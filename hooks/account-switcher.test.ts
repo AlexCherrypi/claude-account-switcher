@@ -40,6 +40,8 @@ function world(on: On, opts: WorldOpts = {}) {
     keychain,
     // access token -> the account and organization the profile endpoint names
     profiles: new Map<string, { accountUuid: string; organizationUuid: string }>(),
+    // What else the usage endpoint answers for a token, beside the two windows.
+    usageExtra: new Map<string, Record<string, unknown>>(),
     usage: new Map<string, { five_hour: number; seven_day: number }>([
       ['at-a1', { five_hour: 91, seven_day: 40 }],
       ['session', { five_hour: 91, seven_day: 40 }],
@@ -138,6 +140,7 @@ function world(on: On, opts: WorldOpts = {}) {
       return answer(200, {
         five_hour: { utilization: u.five_hour, resets_at: new Date(NOW + 2 * HOUR).toISOString() },
         seven_day: { utilization: u.seven_day, resets_at: new Date(NOW + 72 * HOUR).toISOString() },
+        ...seen.usageExtra.get(key),
       })
     }
     return answer(404, {})
@@ -234,6 +237,28 @@ describe('limits without switching', () => {
     expect(text).toContain('You may switch on your own')
     // The active account is read with the session's own credential, B with its token.
     expect(file(seen, `${STORE}/bbbb-2222.json`).lastUsage.limits[0].percent).toBe(12)
+  })
+
+  test('a model\'s own weekly limit is listed per account, by the model\'s name', async ($, on) => {
+    const { seen } = world(on)
+    const model = { current: 'claude-opus-5-5' }
+    on('session.model', () => ({ value: model.current }) as never)
+    saveB(seen)
+    const week = new Date(NOW + 72 * HOUR).toISOString()
+    const scoped = (percent: number, resets_at: string) => ({ kind: 'weekly_scoped', group: 'weekly', percent, resets_at, scope: { model: { display_name: 'Fable', id: null }, surface: null } })
+    // A: in limits[], resetting with the 7-day window; B: only in model_scoped[], with a reset of its own.
+    seen.usageExtra.set('session', { limits: [{ kind: 'session', percent: 91 }, { kind: 'weekly_all', percent: 40 }, scoped(36, week)] })
+    seen.usageExtra.set('at-b1', { limits: [], model_scoped: [{ display_name: 'Fable', utilization: 99, resets_at: new Date(NOW + 24 * HOUR).toISOString() }] })
+    const text = String((await call($, 'accounts')).result)
+    expect(text).toContain('5-hour 91% (resets in 2 h 0 min) · 7-day 40% (resets in 3 d 0 h) · Fable 36% · read just now')
+    expect(text).toContain('└ 5-hour 12% (resets in 2 h 0 min) · 7-day 30% (resets in 3 d 0 h) · Fable 99% (resets in 24 h 0 min) · read just now')
+    // It is shown, but an account is full only by its 5-hour or 7-day limit …
+    expect(text).toContain('Most room elsewhere: 1. private')
+    expect(text).not.toContain('full')
+    // … and has no room for a session on that very model once the model's limit is used up.
+    model.current = 'claude-fable-5-2'
+    expect(String((await call($, 'accounts')).result)).toContain('No other account with room known.')
+    expect(file(seen, `${STORE}/bbbb-2222.json`).lastUsage.limits[2]).toEqual({ kind: 'seven_day_scoped:Fable', percent: 99, resetsAt: new Date(NOW + 24 * HOUR).toISOString() })
   })
 
   test('renews an inactive account whose token ran out, and saves the new pair', async ($, on) => {

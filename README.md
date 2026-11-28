@@ -2,7 +2,8 @@
 
 A Claude Code mod for people with more than one Claude account. It keeps every account you sign
 in with in a file of its own, switches Claude Code to another account in seconds (no restart, no
-`/login`), and reads the 5-hour and 7-day limits of **every** account without switching to it.
+`/login`), and reads the 5-hour and 7-day limits of **every** account without switching to it –
+and, where an account has one, a model's own weekly limit (e.g. `Fable 36%`).
 If you let it (on by default), the model can do the same on its own, e.g. to move to an account
 with room when the active one runs out. It works together with [CTM](https://github.com/AlexCherrypi/ctm).
 
@@ -19,7 +20,7 @@ two accounts, each with its own login and limits.
 | `email`, `displayName`, `organizationName`, `organizationUuid`, `subscriptionType` | Who it is, to tell the accounts apart |
 | `oauthAccount` | The account record Claude Code keeps in `~/.claude.json` |
 | `claudeAiOauth` | The login itself: access token, refresh token, expiry, scopes |
-| `lastUsage` | The last 5-hour / 7-day reading |
+| `lastUsage` | The last 5-hour / 7-day reading, with a model's own weekly limit where the account has one |
 | `needsLogin` | Set when its refresh token was refused: sign in with it again |
 | `note`, `noteBy`, `noteAt` | Its note (see [Notes per account](#notes-per-account)), who wrote it (`user` or `model`) and when |
 
@@ -90,7 +91,11 @@ for 3 minutes, and `refresh` reads again (at most every 30 s per account).
 
 - `mcp__account-switcher__accounts` `{ refresh? }`: the saved accounts, which one is active, each
   one's 5-hour and 7-day limits, the account with the most room, and whether the model may
-  switch.
+  switch. A weekly limit that counts one model only (the usage endpoint's `limits[]` of kind
+  `weekly_scoped`, else `model_scoped[]`) is listed under the model's name, e.g. `Fable 36%`,
+  with its reset where that is not the 7-day window's. An account counts as full by its
+  5-hour or 7-day limit only – but one whose limit for the session's own model is used up (97%
+  and more) is not named as the account with the most room.
 - `mcp__account-switcher__switch` `{ account, reason }`: switches to another saved account, which
   the model names by label, email, display name, its number in the list, or uuid. The model can
   only switch:

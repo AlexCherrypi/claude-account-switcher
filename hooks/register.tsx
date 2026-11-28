@@ -42,7 +42,9 @@ type OAuthTokens = {
 }
 
 type LimitKind = 'five_hour' | 'seven_day'
-type Limit = { kind: LimitKind; percent: number; resetsAt: string | null }
+// kind: a LimitKind, or SCOPED + a model's name for a weekly limit that counts that model
+// only (e.g. "seven_day_scoped:Fable") – shown, but never what makes an account full.
+type Limit = { kind: string; percent: number; resetsAt: string | null }
 type Usage = { at: number; limits: Limit[] }
 
 // One file per account.
@@ -115,6 +117,7 @@ const HTTP_TIMEOUT_MS = 15_000
 // Past these, an account counts as full (CTM's built-in safety marks).
 const FULL_AT: Record<LimitKind, number> = { five_hour: 95, seven_day: 97 }
 const STORE_SETTINGS = 'settings'
+const SCOPED = 'seven_day_scoped:'
 
 let allowModelSwitchDefault = true
 let cooldownMs = 5 * MINUTE
@@ -641,7 +644,25 @@ function parseUsage(text: string, at: number): Usage | null {
     const reset = typeof x.resets_at === 'string' && Number.isFinite(Date.parse(x.resets_at)) ? new Date(Date.parse(x.resets_at)).toISOString() : null
     limits.push({ kind, percent: x.utilization, resetsAt: reset })
   }
-  return { at, limits }
+  // The weekly limits that count one model only, each with a percentage of its own: limits[]
+  // names them as { kind: 'weekly_scoped', percent, resets_at, scope: { model: { display_name } } },
+  // model_scoped[] as { display_name, utilization, resets_at } – read where limits[] names none.
+  const scoped: Limit[] = []
+  const add = (name: unknown, percent: unknown, resetsAt: unknown) => {
+    const n = typeof name === 'string' ? name.replace(/\s+/g, ' ').trim().slice(0, 40) : ''
+    if (!n || typeof percent !== 'number' || !Number.isFinite(percent) || scoped.some(l => l.kind === SCOPED + n)) return
+    const reset = typeof resetsAt === 'string' && Number.isFinite(Date.parse(resetsAt)) ? new Date(Date.parse(resetsAt)).toISOString() : null
+    scoped.push({ kind: SCOPED + n, percent, resetsAt: reset })
+  }
+  for (const l of Array.isArray(body.limits) ? body.limits : []) {
+    if (!isObject(l) || l.kind !== 'weekly_scoped') continue
+    const model = isObject(l.scope) ? l.scope.model : null
+    add(isObject(model) ? model.display_name : null, l.percent, l.resets_at)
+  }
+  if (scoped.length === 0) {
+    for (const m of Array.isArray(body.model_scoped) ? body.model_scoped : []) if (isObject(m)) add(m.display_name, m.utilization, m.resets_at)
+  }
+  return { at, limits: limits.length > 0 ? [...limits, ...scoped] : limits }
 }
 
 class AuthError extends Error {}
@@ -772,13 +793,38 @@ function fmtLimits(u: Usage | null, at: number, lang: Lang = 'en'): string {
     else parts.push(msg(lang, 'limit')(name, fmtPercent(l.percent), reset !== null ? fmtSpan(at, reset, lang) : null))
   }
   if (parts.length === 0) return msg(lang, 'noLimits')
+  // A model's own weekly limit, by its name; its reset only where it is not the 7-day window's.
+  const week = limitOf(u, 'seven_day')?.resetsAt ?? null
+  for (const l of u.limits) {
+    if (!l.kind.startsWith(SCOPED)) continue
+    const name = l.kind.slice(SCOPED.length)
+    const reset = l.resetsAt ? Date.parse(l.resetsAt) : null
+    const own = reset !== null && (week === null || Math.abs(reset - Date.parse(week)) > MINUTE)
+    if (reset !== null && reset <= at) parts.push(msg(lang, 'windowReset')(name))
+    else parts.push(msg(lang, 'limit')(name, fmtPercent(l.percent), own ? fmtSpan(at, reset as number, lang) : null))
+  }
   return `${parts.join(' · ')} · ${at - u.at < MINUTE ? msg(lang, 'readJustNow') : msg(lang, 'readAgo')(fmtSpan(u.at, at, lang))}`
 }
 
-// The account with the most room: neither limit near full, the lowest 5-hour use first.
-function bestOther(readings: Reading[], activeUuid: string | null, at: number): Reading | null {
+// Whether the account's weekly limit for the session's own model is used up: a limit under
+// a model's name (e.g. "Fable") counts where the session's model id holds that name.
+function isModelFull(u: Usage | null, model: string | null, at: number): boolean {
+  if (!u || !model) return false
+  const id = model.toLowerCase()
+  return u.limits.some(l => l.kind.startsWith(SCOPED) && id.includes(l.kind.slice(SCOPED.length).toLowerCase()) && (percentNow(l, at) ?? 0) >= FULL_AT.seven_day)
+}
+
+// The account with the most room: neither limit near full, nor the weekly limit of the
+// session's model (`model`, its id) where the account has one; the lowest 5-hour use first.
+function bestOther(readings: Reading[], activeUuid: string | null, at: number, model: string | null = null): Reading | null {
   const candidates = readings.filter(
-    r => keyOfFile(r.account.data) !== activeUuid && r.usage && !isFull(r.usage, at) && !r.account.data.needsLogin && levelOf(r.account.data) !== 'block',
+    r =>
+      keyOfFile(r.account.data) !== activeUuid &&
+      r.usage &&
+      !isFull(r.usage, at) &&
+      !isModelFull(r.usage, model, at) &&
+      !r.account.data.needsLogin &&
+      levelOf(r.account.data) !== 'block',
   )
   candidates.sort((a, b) => {
     const p = (r: Reading, k: LimitKind) => percentNow(limitOf(r.usage, k), at) ?? 0
@@ -1003,7 +1049,8 @@ async function overview($: EngineInterface, { refresh, forModel = false }: { ref
     if (note) lines.push(`└ ${note}`)
   })
   if (syncError) lines.push(t('couldNotReadLogin')(syncError))
-  const best = bestOther(readings, activeUuid, at)
+  const model = (await safe(() => $.session.model())) ?? null
+  const best = bestOther(readings, activeUuid, at, typeof model === 'string' ? model : null)
   const may = await modelMaySwitch($)
   lines.push(
     best
@@ -1213,7 +1260,7 @@ const NOTES_RULE =
 const BRIEFING = [
   '# Account switcher',
   'The user keeps several Claude accounts; the account-switcher plugin can switch this session (and every Claude Code session on this machine) between them in seconds, without a restart.',
-  `- ${T_ACCOUNTS}: the saved accounts (label, email, name, organization, plan), which is active, and each one's 5-hour and 7-day limits – read from the server without switching; refresh=true reads them anew.`,
+  `- ${T_ACCOUNTS}: the saved accounts (label, email, name, organization, plan), which is active, and each one's 5-hour and 7-day limits – read from the server without switching; refresh=true reads them anew. A figure under a model's name (e.g. "Fable 36%") is that account's weekly limit for that model alone: when it is what runs out, another account's may still have room.`,
   `- ${T_SWITCH}: switches to another saved account from your next request on (needs "account" and a short "reason"). Only while the user lets you – ${T_ACCOUNTS} says whether. To an account marked "model may switch here" it switches at once, not more often than the cooldown; to one marked "model may NOT switch here" you may not switch at all – do not try, suggest it to the user if it is the only one with room.`,
   `- ${T_SAVE}: saves the account signed in now (normally that happens on its own).`,
   `- ${T_NOTE}: reads or sets an account's note. ${NOTES_RULE} Change a note only when the user asks you to or agrees; they are told when you do.`,
