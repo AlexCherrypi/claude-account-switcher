@@ -679,41 +679,99 @@ describe('the store is not the model\'s', () => {
   })
 })
 
-describe('the settings pane', () => {
+describe('the pane: the list, then one account', () => {
   const PANE = {
     plugin: 'account-switcher',
     component: 'Pane',
     requestId: 'account-switcher',
     props: { title: 'Accounts', isFocused: true, bodyColumns: 100, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} },
   } as const
+  type Found = { text?: string } | undefined
 
-  test('Enter on an account toggles switch freely and never – on every surface', { options: { neverSwitch: 'Work Inc' } }, async ($, on) => {
+  test('a row opens the account’s page, where its level is changed – on every surface', { options: { neverSwitch: 'Work Inc' } }, async ($, on) => {
     const { seen } = world(on)
     saveB(seen, tokens('b1'), false)
     await $.session.start({ cwd: '/' } as never)
     await call($, 'accounts') // reads the limits the pane shows
-    expect(await command($, 'settings')).toContain('Account settings opened')
+    expect(await command($, 'settings')).toContain('Accounts opened')
 
     for (const surface of ['terminal', 'desktop'] as const) {
       const ui = await $.ui.mount({ ...PANE, surface } as never)
-      const row = async (key: string) => (await ui.find({ type: 'Button', key } as never)) as { text?: string } | undefined
-      expect((await row('bbbb-2222|org-b'))?.text).toMatch(/private .*alice@home\.example.*\[model: switch freely\]/)
-      expect((await row('aaaa-1111|org-a'))?.text).toMatch(/▶ alice .*\[model: never, enforced\]/)
-      expect((await ui.find({ type: 'Text', text: /5-hour 91%/ } as never))).toBeTruthy()
+      const button = async (key: string) => (await ui.find({ type: 'Button', key } as never)) as Found
 
+      // The list: every account with its limits, and nothing to change yet.
+      expect((await button('aaaa-1111|org-a'))?.text).toMatch(/▶ alice .*5h .*91%/)
+      expect((await button('bbbb-2222|org-b'))?.text).toMatch(/○ private/)
+      expect(await button('level:bbbb-2222|org-b')).toBeUndefined()
+      expect(await button('switch:bbbb-2222|org-b')).toBeUndefined()
+      expect(await ui.find({ type: 'Text', text: /alice@work\.example.*the model may not switch here/ } as never)).toBeTruthy()
+
+      // A press on the row opens the account's page.
       await ui.press({ key: 'bbbb-2222|org-b' } as never)
+      expect(await button('aaaa-1111|org-a')).toBeUndefined()
+      expect((await button('level:bbbb-2222|org-b'))?.text).toMatch(/Model may switch here: yes/)
+      await ui.press({ key: 'level:bbbb-2222|org-b' } as never)
       expect(file(seen, `${STORE}/bbbb-2222.json`).modelBlocked).toBe(true)
-      expect((await row('bbbb-2222|org-b'))?.text).toMatch(/\[model: never\]/)
-      await ui.press({ key: 'bbbb-2222|org-b' } as never)
+      expect((await button('level:bbbb-2222|org-b'))?.text).toMatch(/switch here: no/)
+      await ui.press({ key: 'level:bbbb-2222|org-b' } as never)
       expect(file(seen, `${STORE}/bbbb-2222.json`).modelBlocked).toBe(false)
-      expect((await row('bbbb-2222|org-b'))?.text).toMatch(/\[model: switch freely\]/)
 
-      // The block is enforced for alice: Enter cannot lift it.
+      // Back on the list; alice's block is enforced, so her page has no button for it.
+      await ui.press({ key: 'back' } as never)
       await ui.press({ key: 'aaaa-1111|org-a' } as never)
-      expect((await row('aaaa-1111|org-a'))?.text).toMatch(/\[model: never, enforced\]/)
-      expect(seen.toasts.some(t => t.includes('never-switch list'))).toBe(true)
+      expect(await button('level:aaaa-1111|org-a')).toBeUndefined()
+      expect(await ui.find({ type: 'Text', text: /Model may switch here: no \(set by the neverSwitch option\)/ } as never)).toBeTruthy()
+      expect(await ui.find({ type: 'Text', text: /5-hour .*91%.*resets in 2 h 0 min/ } as never)).toBeTruthy()
+      await ui.press({ key: 'back' } as never)
+      expect(await button('aaaa-1111|org-a')).toBeTruthy()
       await ui.unmount()
     }
+  })
+
+  test('/account settings <name> opens that account’s page', async ($, on) => {
+    const { seen } = world(on)
+    saveB(seen, tokens('b1'), false)
+    await $.session.start({ cwd: '/' } as never)
+    expect(await command($, 'settings private')).toContain('Account private opened')
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' } as never)
+    expect(await ui.find({ type: 'Button', key: 'switch:bbbb-2222|org-b' } as never)).toBeTruthy()
+    await ui.unmount()
+    expect(await command($, 'settings nobody')).toContain('no saved account fits "nobody"')
+    // /account alone starts on the list again.
+    await command($, '')
+    const list = await $.ui.mount({ ...PANE, surface: 'terminal' } as never)
+    expect(await list.find({ type: 'Button', key: 'aaaa-1111|org-a' } as never)).toBeTruthy()
+    await list.unmount()
+  })
+
+  test('the list says whether the model switches on its own, and changes it', async ($, on) => {
+    world(on)
+    const session = mock.session(on)
+    await $.session.start({ cwd: '/' } as never)
+    await command($, '')
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' } as never)
+    const auto = async () => ((await ui.find({ type: 'Button', key: 'auto' } as never)) as Found)?.text
+    expect(await auto()).toMatch(/The model switches on its own: yes/)
+    await ui.press({ key: 'auto' } as never)
+    expect(await auto()).toMatch(/on its own: no/)
+    expect(await command($, 'auto')).toContain('The model may switch on its own: no')
+    expect(JSON.stringify(session.appended())).toContain('You may NOT switch accounts on your own any more')
+    await ui.unmount()
+  })
+
+  test('a narrow pane draws the figures without bars', async ($, on) => {
+    world(on)
+    await $.session.start({ cwd: '/' } as never)
+    await call($, 'accounts')
+    await command($, '')
+    const wide = await $.ui.mount({ ...PANE, surface: 'terminal' } as never)
+    expect(((await wide.find({ type: 'Button', key: 'aaaa-1111|org-a' } as never)) as Found)?.text).toMatch(/5h █+░* +91%/)
+    await wide.unmount()
+    const narrow = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 50 }, surface: 'terminal' } as never)
+    const text = ((await narrow.find({ type: 'Button', key: 'aaaa-1111|org-a' } as never)) as Found)?.text ?? ''
+    expect(text).toMatch(/5h +91%/)
+    expect(text).not.toMatch(/█/)
+    await narrow.unmount()
   })
 })
 
@@ -725,7 +783,7 @@ describe('managing accounts in the pane', () => {
     props: { title: 'Accounts', isFocused: true, bodyColumns: 100, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} },
   } as const
 
-  test('switch, rename and remove (with a second press) from the pane', async ($, on) => {
+  test('switch, rename and remove (with a second press) on an account’s page', async ($, on) => {
     const { seen } = world(on)
     mock.session(on)
     saveB(seen, tokens('b1'), false)
@@ -734,31 +792,40 @@ describe('managing accounts in the pane', () => {
     const ui = await $.ui.mount({ ...PANE, surface: 'terminal' } as never)
     const button = async (key: string) => (await ui.find({ type: 'Button', key } as never)) as { text?: string } | undefined
 
-    // The active account has no Switch or Remove.
+    // The active account's page has no Switch or Remove.
+    await ui.press({ key: 'aaaa-1111|org-a' } as never)
     expect(await button('switch:aaaa-1111|org-a')).toBeUndefined()
     expect(await button('remove:aaaa-1111|org-a')).toBeUndefined()
+    expect(await ui.find({ type: 'Text', text: /This is the account in use/ } as never)).toBeTruthy()
+    await ui.press({ key: 'back' } as never)
 
     // Rename.
+    await ui.press({ key: 'bbbb-2222|org-b' } as never)
     await (ui as unknown as { input: (a: unknown) => Promise<unknown> }).input({ key: 'label:bbbb-2222|org-b', text: 'home' } as never)
     expect(file(seen, `${STORE}/bbbb-2222.json`).label).toBe('home')
     await (ui as unknown as { input: (a: unknown) => Promise<unknown> }).input({ key: 'label:bbbb-2222|org-b', text: 'alice' } as never)
     expect(seen.toasts.some(t => t.includes('the label "alice" is taken'))).toBe(true)
     expect(file(seen, `${STORE}/bbbb-2222.json`).label).toBe('home')
 
-    // Switch: the user's own, no dialog.
+    // Switch: the user's own, no dialog; the page stays, now the active account's.
+    expect((await button('switch:bbbb-2222|org-b'))?.text).toMatch(/^Switch here/)
     await ui.press({ key: 'switch:bbbb-2222|org-b' } as never)
     expect(seen.questions).toEqual([])
     expect(file(seen, CREDS).claudeAiOauth.accessToken).toBe('at-b1')
-    expect((await button('bbbb-2222|org-b'))?.text).toMatch(/^▶ home/)
+    expect(await button('switch:bbbb-2222|org-b')).toBeUndefined()
+    await ui.press({ key: 'back' } as never)
+    expect((await button('bbbb-2222|org-b'))?.text).toMatch(/▶ home/)
 
-    // Remove alice, now inactive: the first press only asks.
-    expect((await button('remove:aaaa-1111|org-a'))?.text).toBe('Remove')
+    // Remove alice, now inactive: the first press only asks; after the second the list is back.
+    await ui.press({ key: 'aaaa-1111|org-a' } as never)
+    expect((await button('remove:aaaa-1111|org-a'))?.text).toMatch(/^Remove/)
     await ui.press({ key: 'remove:aaaa-1111|org-a' } as never)
     expect(seen.files.has(`${STORE}/aaaa-1111_org-a.json`)).toBe(true)
     expect((await button('remove:aaaa-1111|org-a'))?.text).toMatch(/Really remove\? Press again/)
     await ui.press({ key: 'remove:aaaa-1111|org-a' } as never)
     expect(seen.files.has(`${STORE}/aaaa-1111_org-a.json`)).toBe(false)
     expect(await button('aaaa-1111|org-a')).toBeUndefined()
+    expect(await button('bbbb-2222|org-b')).toBeTruthy()
     await ui.unmount()
   })
 
@@ -768,8 +835,9 @@ describe('managing accounts in the pane', () => {
     await $.session.start({ cwd: '/' } as never)
     await command($, 'settings')
     const ui = await $.ui.mount({ ...PANE, surface: 'mobile' } as never)
-    expect(await ui.find({ type: 'Input' } as never)).toBeUndefined()
     await ui.press({ key: 'bbbb-2222|org-b' } as never)
+    expect(await ui.find({ type: 'Input' } as never)).toBeUndefined()
+    await ui.press({ key: 'level:bbbb-2222|org-b' } as never)
     expect(file(seen, `${STORE}/bbbb-2222.json`).modelBlocked).toBe(true)
     await ui.unmount()
   })
@@ -814,9 +882,11 @@ describe('languages', () => {
       surface: 'desktop',
       props: { title: 'Comptes', isFocused: true, bodyColumns: 100, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} },
     } as never)
-    expect((await ui.find({ type: 'Button', key: 'bbbb-2222|org-b' } as never) as { text?: string })?.text).toContain('[IA : changer librement]')
+    expect(await ui.find({ type: 'Text', text: /Choisis un compte/ } as never)).toBeTruthy()
+    await ui.press({ key: 'bbbb-2222|org-b' } as never)
+    expect((await ui.find({ type: 'Button', key: 'level:bbbb-2222|org-b' } as never) as { text?: string })?.text).toContain('L’IA peut passer ici : oui')
     expect((await ui.find({ type: 'Button', key: 'switch:bbbb-2222|org-b' } as never) as { text?: string })?.text).toBe('Passer ici')
-    expect(await ui.find({ type: 'Text', text: /Tab \/ flèches/ } as never)).toBeTruthy()
+    expect((await ui.find({ type: 'Button', key: 'back' } as never) as { text?: string })?.text).toContain('Tous les comptes')
     await ui.unmount()
   })
 
@@ -837,7 +907,7 @@ describe('/account alone', () => {
   test('opens the pane; where nothing draws it, the list', async ($, on) => {
     world(on)
     await $.session.start({ cwd: '/' } as never)
-    expect(await command($, '')).toContain('Account settings opened')
+    expect(await command($, '')).toContain('Accounts opened')
   })
 
   test('headless: the list', async ($, on) => {
@@ -859,6 +929,7 @@ describe('the model hears of a change in the pane', () => {
       props: { title: 'Accounts', isFocused: true, bodyColumns: 100, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} },
     } as never)
     await ui.press({ key: 'bbbb-2222|org-b' } as never)
+    await ui.press({ key: 'level:bbbb-2222|org-b' } as never)
     const texts = JSON.stringify(session.appended())
     expect(texts).toContain('[The user changed this in the account settings pane.] The model may no longer switch to private')
     await ui.unmount()
@@ -906,6 +977,7 @@ describe('notes', () => {
       plugin: 'account-switcher', component: 'Pane', requestId: 'account-switcher', surface: 'terminal',
       props: { title: 'Accounts', isFocused: true, bodyColumns: 100, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} },
     } as never)
+    await ui.press({ key: 'bbbb-2222|org-b' } as never)
     await (ui as unknown as { input: (a: unknown) => Promise<unknown> }).input({ key: 'note:bbbb-2222|org-b', text: 'nur am Wochenende' } as never)
     expect(file(seen, `${STORE}/bbbb-2222.json`).note).toBe('nur am Wochenende')
     expect(seen.toasts.some(t => t.includes('Notiz für private'))).toBe(true)

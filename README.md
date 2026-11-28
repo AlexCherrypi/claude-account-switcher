@@ -137,22 +137,35 @@ on *ask first* is now **allowed**; nothing has to be done, the old setting is si
 `neverSwitch`: a list an organization set to keep the model from switching on its own stays a
 limit rather than turning into a free pass.
 
-**The settings pane.** `/account` (or `/account settings`) opens a pane to manage your accounts. Each account
-shows its short name, email, organization and plan, its last limits, and what the model may do.
-Below that are its buttons:
+**The pane.** `/account` opens a pane with two pages.
 
-- **[model: …]**: Enter toggles it, *switch freely ↔ never*. Where the block is enforced it
-  stays *never*.
-- **Switch here**: your own switch. The model is told with its next turn.
-- **Remove**: deletes the account's file. The first press asks *Really remove? Press again*.
-  The active account has no Remove, because autoSave would save it again at once.
+*The list* comes first: one row per account with its short name and its limits as bars and
+figures (5h, 7d, and a model's own weekly limit such as Fable's), and under it the email,
+organization, plan and the start of its note. The active account is marked `▶`. A row is one
+button: **click** it anywhere, press its **number**, or move to it with Tab or the arrows and
+press Enter. Below the list, **Read limits anew** (`r`) asks the server for every account's
+limits, and **The model switches on its own: yes/no** (`a`) is `/account auto`.
+
+*An account's page* opens from its row (or with `/account settings <name>`). It shows each
+limit with a longer bar and when it resets, the note, and the account's own buttons, each with
+its letter:
+
+- **← All accounts** (`b`, or **Esc**): back to the list.
+- **Switch here** (`s`): your own switch. The model is told with its next turn. The active
+  account says *This is the account in use* instead.
+- **Model may switch here: yes/no** (`m`): press to change it. Where the block is enforced it
+  says so and has no button.
+- **Remove** (`x`): deletes the account's file. The first press asks *Really remove? Press
+  again*. The active account has no Remove, because autoSave would save it again at once.
 - **Name**: a text field to rename it. A name another account carries is refused. Mobile draws
   no text fields, so use `/account label` there.
 - **Note**: a text field for its note (empty removes it). The model is told with its next turn.
   On mobile, use `/account note`.
 
-At the top, **Read limits anew** asks the server for every account's limits. **Tab** or the
-arrows move between the buttons, **Enter** presses one, and **Esc** closes the pane.
+**Esc** on the list closes the pane. The mouse works where the surface has one: the desktop
+and mobile apps, and the terminal in fullscreen mode (`"tui": "fullscreen"` in the settings); in the terminal's
+default mode the numbers and letters do the same. Docked beside the transcript the pane is
+narrow, so the list shortens its bars there or keeps only the figures.
 
 `/account` shows each account as *model may switch here*, *model may NOT switch here* or
 *model may NOT switch here (enforced)*.
@@ -211,7 +224,7 @@ organizations. A label another account already carries is refused.
 ## `/account`
 
 ```
-/account                      open the settings pane (where nothing can draw it, the list)
+/account                      open the pane on the list of accounts (where nothing can draw it, the list as text)
 /account list                 list the accounts with their limits (a reading up to 3 min old)
 /account usage                the same, every account read anew
 /account save [label]         save the account signed in now (optionally with a label)
@@ -219,7 +232,7 @@ organizations. A label another account already carries is refused.
 /account label <name> <label> set or (no label) remove a label
 /account note <name> [text]   set or (no text) remove an account's note
 /account remove <name>        delete an account's file (not the active one)
-/account settings             a pane to manage them: level, switch, rename, remove, read limits
+/account settings [name]      the pane: the list of accounts, or with a name that account's page
 /account allow <name>         let the model switch to this account on its own (the default)
 /account block <name>         the model may never switch to this account (you still can)
 /account auto on|off|default  let the model switch at all, or not
