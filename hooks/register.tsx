@@ -1,6 +1,6 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
-import type { AccountRow } from '../types'
+import type { AccountRow, LimitBar } from '../types'
 import { langOf, msg } from './i18n'
 import type { Lang } from './i18n'
 
@@ -116,6 +116,8 @@ const LOGIN_LOOKS_MS = [5_000, 15_000, 30_000, 60_000, 2 * MINUTE] // after /log
 const HTTP_TIMEOUT_MS = 15_000
 // Past these, an account counts as full (CTM's built-in safety marks).
 const FULL_AT: Record<LimitKind, number> = { five_hour: 95, seven_day: 97 }
+// From here a limit's bar is drawn as running high.
+const HIGH_AT = 80
 const STORE_SETTINGS = 'settings'
 const SCOPED = 'seven_day_scoped:'
 
@@ -782,32 +784,75 @@ function isFull(u: Usage | null, at: number): boolean {
   return (['five_hour', 'seven_day'] as const).some(k => (percentNow(limitOf(u, k), at) ?? 0) >= FULL_AT[k])
 }
 
-function fmtLimits(u: Usage | null, at: number, lang: Lang = 'en'): string {
-  if (!u) return msg(lang, 'limitsUnknown')
-  const parts: string[] = []
-  for (const [kind, name] of [['five_hour', msg(lang, 'fiveHour')], ['seven_day', msg(lang, 'sevenDay')]] as const) {
-    const l = limitOf(u, kind)
-    if (!l) continue
+// One limit of a reading as it is shown: the 5-hour and 7-day limits, then each model's own.
+type LimitPart = {
+  name: string
+  short: string
+  // 0 where the window has reset since the reading.
+  percent: number
+  isReset: boolean
+  // When it resets, where that is worth saying: a model's only where it is not the 7-day window's.
+  resetsAt: number | null
+  isModel: boolean
+  // Nothing more goes through it.
+  isFull: boolean
+}
+
+// Empty where the reading holds neither the 5-hour nor the 7-day limit.
+function limitParts(u: Usage, at: number, lang: Lang = 'en'): LimitPart[] {
+  const parts: LimitPart[] = []
+  const add = (l: Limit, name: string, short: string, fullAt: number, isModel: boolean, ownReset: boolean) => {
     const reset = l.resetsAt ? Date.parse(l.resetsAt) : null
-    if (reset !== null && reset <= at) parts.push(msg(lang, 'windowReset')(name))
-    else parts.push(msg(lang, 'limit')(name, fmtPercent(l.percent), reset !== null ? fmtSpan(at, reset, lang) : null))
+    const isReset = reset !== null && reset <= at
+    parts.push({ name, short, percent: isReset ? 0 : l.percent, isReset, resetsAt: ownReset && !isReset ? reset : null, isModel, isFull: !isReset && l.percent >= fullAt })
   }
-  if (parts.length === 0) return msg(lang, 'noLimits')
+  for (const [kind, key, short] of [['five_hour', 'fiveHour', '5h'], ['seven_day', 'sevenDay', '7d']] as const) {
+    const l = limitOf(u, kind)
+    if (l) add(l, msg(lang, key), short, FULL_AT[kind], false, true)
+  }
+  if (parts.length === 0) return parts
   // A model's own weekly limit, by its name; its reset only where it is not the 7-day window's.
   const week = limitOf(u, 'seven_day')?.resetsAt ?? null
   for (const l of u.limits) {
     if (!l.kind.startsWith(SCOPED)) continue
     const name = l.kind.slice(SCOPED.length)
     const reset = l.resetsAt ? Date.parse(l.resetsAt) : null
-    const own = reset !== null && (week === null || Math.abs(reset - Date.parse(week)) > MINUTE)
-    if (reset !== null && reset <= at) parts.push(msg(lang, 'windowReset')(name))
-    else {
-      // Used up: that model gets no further here, whatever room the 7-day limit has.
-      const usedUp = l.percent >= FULL_AT.seven_day ? ` – ${msg(lang, 'usedUp')}` : ''
-      parts.push(msg(lang, 'limit')(name, fmtPercent(l.percent), own ? fmtSpan(at, reset as number, lang) : null) + usedUp)
-    }
+    add(l, name, name, FULL_AT.seven_day, true, reset !== null && (week === null || Math.abs(reset - Date.parse(week)) > MINUTE))
   }
-  return `${parts.join(' · ')} · ${at - u.at < MINUTE ? msg(lang, 'readJustNow') : msg(lang, 'readAgo')(fmtSpan(u.at, at, lang))}`
+  return parts
+}
+
+function fmtRead(u: Usage, at: number, lang: Lang): string {
+  return at - u.at < MINUTE ? msg(lang, 'readJustNow') : msg(lang, 'readAgo')(fmtSpan(u.at, at, lang))
+}
+
+function fmtLimits(u: Usage | null, at: number, lang: Lang = 'en'): string {
+  if (!u) return msg(lang, 'limitsUnknown')
+  const parts = limitParts(u, at, lang)
+  if (parts.length === 0) return msg(lang, 'noLimits')
+  const texts = parts.map(p => {
+    if (p.isReset) return msg(lang, 'windowReset')(p.name)
+    // Used up: that model gets no further here, whatever room the 7-day limit has.
+    const usedUp = p.isModel && p.isFull ? ` – ${msg(lang, 'usedUp')}` : ''
+    return msg(lang, 'limit')(p.name, fmtPercent(p.percent), p.resetsAt !== null ? fmtSpan(at, p.resetsAt, lang) : null) + usedUp
+  })
+  return `${texts.join(' · ')} · ${fmtRead(u, at, lang)}`
+}
+
+// The same limits as the pane draws them.
+function limitBars(u: Usage | null | undefined, at: number, lang: Lang): LimitBar[] {
+  if (!u) return []
+  return limitParts(u, at, lang).map(p => ({
+    name: p.name,
+    short: p.short,
+    percent: Math.max(0, Math.min(100, p.percent)),
+    text: fmtPercent(p.percent),
+    reset: [
+      p.isReset ? msg(lang, 'paneWindowReset') : p.resetsAt !== null ? msg(lang, 'paneResets')(fmtSpan(at, p.resetsAt, lang)) : '',
+      p.isFull ? msg(lang, p.isModel ? 'usedUp' : 'full') : '',
+    ].filter(Boolean).join(' · '),
+    tone: p.isFull ? 'full' : p.percent >= HIGH_AT ? 'high' : 'ok',
+  }))
 }
 
 // Whether the account's weekly limit for the session's own model is used up: a limit under
@@ -861,12 +906,18 @@ function nextLevel(level: Level): Level {
   return level === 'allow' ? 'block' : 'allow'
 }
 
-function levelText(level: Level, lang: Lang): string {
-  return msg(lang, level === 'allow' ? 'levelAllow' : 'levelBlock')
-}
-
 const PANE = 'account-switcher'
-const rows = atom({ plugin: 'account-switcher', key: 'rows' } as const, [] as AccountRow[], { shape: 'rows-3' })
+const rows = atom({ plugin: 'account-switcher', key: 'rows' } as const, [] as AccountRow[], { shape: 'rows-4' })
+// The account whose page the pane shows; '' the list. `shown` is the same for the hooks that do not draw.
+const view = atom({ plugin: 'account-switcher', key: 'view' } as const, '', { shape: 'view-1' })
+let shown = ''
+// How many accounts the list last drew, for the rows it asks for.
+let paneAccounts = 0
+const ACCOUNT_PAGE_ROWS = 21
+// Wide enough for the list's bars where the pane is docked beside the transcript.
+const PANE_COLUMNS = 84
+const LIST_MAX_ROWS = 32
+const maySwitch = atom({ plugin: 'account-switcher', key: 'maySwitch' } as const, true, { shape: 'may-1' })
 const pendingRemove = atom({ plugin: 'account-switcher', key: 'pendingRemove' } as const, '', { shape: 'pending-1' })
 
 // What the pane draws, from the account files (their last readings: no server request).
@@ -879,17 +930,34 @@ async function refreshRows($: EngineInterface): Promise<void> {
   const list: AccountRow[] = accounts.map(a => ({
     key: keyOfFile(a.data),
     name: shortName(a.data),
-    who: [a.data.email, a.data.organizationName, a.data.subscriptionType].filter(Boolean).join(' · '),
+    // An organization named after the email ("x@y's Organization") says nothing new.
+    who: [a.data.email, a.data.email && a.data.organizationName?.startsWith(a.data.email) ? null : a.data.organizationName, a.data.subscriptionType]
+      .filter(Boolean)
+      .join(' · '),
     level: levelOf(a.data),
     enforced: enforcedBlock(a.data),
     active: keyOfFile(a.data) === activeKey,
     limits:
       (a.data.lastUsage ? fmtLimits(a.data.lastUsage, at, userLang) : msg(userLang, 'limitsNotRead')) +
       (a.data.lastUsage && isFull(a.data.lastUsage, at) ? ` · ${msg(userLang, 'full')}` : ''),
+    bars: limitBars(a.data.lastUsage, at, userLang),
+    read: a.data.lastUsage ? fmtRead(a.data.lastUsage, at, userLang) : '',
     note: a.data.note ?? '',
     noteByModel: a.data.noteBy === 'model',
   }))
   await update($, rows, () => list)
+  paneAccounts = list.length
+  const may = await modelMaySwitch($)
+  await update($, maySwitch, () => may)
+  // An account that is gone has no page.
+  if (shown && !list.some(r => r.key === shown)) await showView($, '')
+}
+
+// Which page the pane shows: an account's (its key), or '' for the list.
+async function showView($: EngineInterface, key: string): Promise<void> {
+  shown = key
+  await update($, view, () => key)
+  await update($, pendingRemove, () => '')
 }
 
 // Deletes an account's file; refused for the active one (autoSave would save it again).
@@ -936,10 +1004,20 @@ function noteForModel(a: AccountFile): string | null {
   return a.note ? `Note (by ${a.noteBy === 'model' ? 'a model' : 'the user'}): ${a.note}` : null
 }
 
-// Opens the settings pane; false where no surface draws it (a headless run).
-async function openPane($: EngineInterface): Promise<boolean> {
+// Opens the pane on the list, or on one account's page; false where no surface draws it
+// (a headless run).
+async function openPane($: EngineInterface, key = ''): Promise<boolean> {
+  await showView($, key)
   await refreshRows($)
-  const r = await safe(() => $.ui.open({ id: PANE, title: msg(userLang, 'paneTitle'), focus: true, closeOnEscape: true }))
+  return placePane($, key)
+}
+
+// Asks for the rows the page needs: the list grows with the accounts, an account's page is
+// as tall as its limits, buttons and fields. Each open sets the pane's size anew.
+async function placePane($: EngineInterface, key: string): Promise<boolean> {
+  const count = paneAccounts
+  const wanted = key ? ACCOUNT_PAGE_ROWS : Math.min(LIST_MAX_ROWS, 5 + 3 * Math.max(1, count))
+  const r = await safe(() => $.ui.open({ id: PANE, title: msg(userLang, 'paneTitle'), focus: true, closeOnEscape: true, rows: wanted, columns: PANE_COLUMNS }))
   return r?.isPlaced === true
 }
 
@@ -1484,15 +1562,39 @@ export const register: Register = (on, options) => {
 
   // ---------------------------------------------------------------- The settings pane
 
+  // Two pages: the list of every account, and one account's page with its limits and settings.
+  // A row of the list is one Button, so a click anywhere on it, its number, or Enter opens it.
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button } = $.ui.resolve(e)
     // Mobile draws no text fields: renaming is /account label there.
     const Input = e.surface === 'mobile' ? null : $.ui.resolve(e).Input
     const list = await read($, rows)
-    const u = <K extends Parameters<typeof msg>[1]>(key: K) => msg(userLang, key)
+    const viewed = await read($, view)
+    const current = list.find(r => r.key === viewed) ?? null
+    shown = current?.key ?? ''
+    const may = await read($, maySwitch)
     const pending = await read($, pendingRemove)
+    const u = <K extends Parameters<typeof msg>[1]>(key: K) => msg(userLang, key)
+    const columns = e.props.bodyColumns
+    // Docked beside the transcript the pane is narrow: shorter texts, buttons one under the other.
+    const narrow = columns < 70
+    // Only a terminal has the keys to name.
+    const keyed = e.surface === 'terminal'
+    const hint = (key: string) => (keyed ? [<Text dimColor>{` (${key})`}</Text>] : [])
     const find = async (key: string) => (await listAccounts($)).find(a => keyOfFile(a.data) === key)
     const say = (text: string) => toast($, `${u('toastHeader')}: ${text}`)
+    const focus = (key: string) => void safe(() => $.ui.focus({ requestId: PANE, key }))
+    const open = (row: AccountRow) => async () => {
+      await showView($, row.key)
+      await placePane($, row.key)
+      focus(row.active ? 'back' : `switch:${row.key}`)
+    }
+    const back = async () => {
+      const from = shown
+      await showView($, '')
+      await placePane($, '')
+      if (from) focus(from)
+    }
     const change = (row: AccountRow) => async () => {
       const account = await find(row.key)
       if (account) {
@@ -1507,6 +1609,13 @@ export const register: Register = (on, options) => {
       }
       await refreshRows($)
     }
+    const changeAuto = async () => {
+      await setModelMaySwitch($, !may)
+      const now = await modelMaySwitch($)
+      say(u('autoChanged')(now))
+      await tellModel($, `[The user changed this in the account settings pane.] ${now ? 'You may now switch accounts on your own when it helps' : 'You may NOT switch accounts on your own any more – suggest switches to the user instead'}.`)
+      await refreshRows($)
+    }
     const switchHere = (row: AccountRow) => async () => {
       await update($, pendingRemove, () => '')
       try {
@@ -1518,13 +1627,14 @@ export const register: Register = (on, options) => {
         say(errorText(err))
       }
       await refreshRows($)
+      focus('back')
     }
     const remove = (row: AccountRow) => async () => {
       if (pending !== row.key) return update($, pendingRemove, () => row.key)
       await update($, pendingRemove, () => '')
       const account = await find(row.key)
       say(account ? await removeAccount($, account, userLang) : u('paneGone'))
-      await refreshRows($)
+      await refreshRows($) // the account is gone: back on the list
     }
     const rename = (row: AccountRow) => async (value: string) => {
       const account = await find(row.key)
@@ -1543,48 +1653,148 @@ export const register: Register = (on, options) => {
       await refreshRows($)
       toast($, u('paneRead'))
     }
+    const TONE = { ok: 'success', high: 'warning', full: 'error' } as const
+    // A limit as a bar of `width` cells: the used part in its tone, the rest dim.
+    const bar = (b: LimitBar, width: number) => {
+      const used = b.percent <= 0 ? 0 : Math.max(1, Math.min(width, Math.round((b.percent / 100) * width)))
+      return [<Text color={TONE[b.tone]}>{'█'.repeat(used)}</Text>, <Text dimColor>{'░'.repeat(width - used)}</Text>]
+    }
+    const figure = (b: LimitBar) => (b.tone === 'ok' ? <Text>{b.text.padStart(4)}</Text> : <Text color={TONE[b.tone]}>{b.text.padStart(4)}</Text>)
+    const refreshButton = (
+      <Button key="refresh" hotkey="r" onPress={refresh}>
+        {u('paneReadAnew')}
+        {...hint('r')}
+      </Button>
+    )
+
+    // ---- One account's page
+    if (current) {
+      const row = current
+      const nameWidth = Math.max(...row.bars.map(b => b.name.length), 0)
+      // The bar takes the room the name, the figure and the longest reset leave, so a line stays one line.
+      const resetWidth = Math.max(...row.bars.map(b => (b.reset ? b.reset.length + 2 : 0)), 0)
+      const width = Math.max(4, Math.min(20, columns - nameWidth - 2 - 1 - 4 - resetWidth))
+      return (
+        <Box flexDirection="column">
+          <Box flexDirection="row">
+            <Button key="back" hotkey="b" {...(row.active ? { autoFocus: true as const } : {})} onPress={back}>
+              {`← ${u('paneBack')}`}
+              {...hint('b')}
+            </Button>
+          </Box>
+          <Box flexDirection="column" marginTop={1}>
+            <Text bold>
+              {row.active ? '▶ ' : '○ '}
+              {row.name}
+              {row.active ? <Text color="success">{`  ${u('paneActive')}`}</Text> : ''}
+            </Text>
+            <Text dimColor>{row.who}</Text>
+          </Box>
+          <Box flexDirection="column" marginTop={1}>
+            {row.bars.length === 0 && <Text dimColor>{row.limits}</Text>}
+            {row.bars.map(b => (
+              <Text key={`bar:${b.name}`}>
+                {`${b.name.padEnd(nameWidth)}  `}
+                {...bar(b, width)}{' '}
+                {figure(b)}
+                <Text dimColor>{b.reset ? `  ${b.reset}` : ''}</Text>
+              </Text>
+            ))}
+            {row.read && <Text dimColor>{row.read}</Text>}
+          </Box>
+          {row.note && (
+            <Box marginTop={1}>
+              {/* Two lines of it: the whole note is in its field below. */}
+              <Text wrap="truncate-end" maxLines={2}>
+                {u('noteLine')(row.note, row.noteByModel)}
+              </Text>
+            </Box>
+          )}
+          <Box flexDirection="row" marginTop={1}>
+            {row.active ? (
+              <Text dimColor>{u('paneInUse')}</Text>
+            ) : (
+              <Button key={`switch:${row.key}`} hotkey="s" variant="primary" autoFocus onPress={switchHere(row)}>
+                {u('paneSwitchHere')}
+                {...hint('s')}
+              </Button>
+            )}
+          </Box>
+          <Box flexDirection="row">
+            {row.enforced ? (
+              <Text dimColor>{`${u('paneMay')(false)} (${u('paneEnforced')})`}</Text>
+            ) : (
+              <Button key={`level:${row.key}`} hotkey="m" onPress={change(row)}>
+                {u('paneMay')(row.level === 'allow')}
+                {...hint('m')}
+              </Button>
+            )}
+          </Box>
+          {!row.active && (
+            <Box flexDirection="row">
+              <Button key={`remove:${row.key}`} hotkey="x" onPress={remove(row)} {...(pending === row.key ? { variant: 'primary' as const } : {})}>
+                {pending === row.key ? u('paneReallyRemove') : u('paneRemove')}
+                {...hint('x')}
+              </Button>
+            </Box>
+          )}
+          <Box flexDirection="row">{refreshButton}</Box>
+          {Input && (
+            <Box flexDirection="column" marginTop={1}>
+              <Input key={`label:${row.key}`} label={u('paneName')} value={row.name} submitLabel={u('paneRename')} onSubmit={rename(row)} />
+              <Input key={`note:${row.key}`} label={u('paneNote')} value={row.note} submitLabel={u('paneSaveNote')} onSubmit={editNote(row)} />
+            </Box>
+          )}
+          <Box marginTop={1}>
+            <Text dimColor>{u(!keyed ? 'paneHelpAccountTouch' : narrow ? 'paneHelpAccountShort' : 'paneHelpAccount')}</Text>
+          </Box>
+        </Box>
+      )
+    }
+
+    // ---- The list
+    const nameWidth = Math.min(20, Math.max(...list.map(r => r.name.length), 0))
+    const width = columns >= 84 ? 8 : columns >= 64 ? 4 : 0
+    const first = Math.max(0, list.findIndex(r => r.active))
     return (
       <Box flexDirection="column">
         <Text bold>{u('paneTitle')}</Text>
-        <Text dimColor>{u('paneHelp')}</Text>
-        <Box flexDirection="row" marginTop={1}>
-          <Button key="refresh" onPress={refresh}>
-            {u('paneReadAnew')}
-          </Button>
-        </Box>
+        <Text dimColor>{u(!keyed ? 'paneHelpTouch' : narrow ? 'paneHelpShort' : 'paneHelp')}</Text>
         {list.length === 0 && <Text dimColor>{u('paneNone')}</Text>}
         {list.map((row, i) => (
           <Box key={`row-${row.key}`} flexDirection="column" marginTop={1}>
-            <Button key={row.key} plain autoFocus={i === 0 ? true : undefined} onPress={change(row)}>
+            <Button key={row.key} plain {...(i < 9 ? { hotkey: String(i + 1) } : {})} {...(i === first ? { autoFocus: true as const } : {})} onPress={open(row)}>
               {row.active ? '▶ ' : '○ '}
-              {row.name} <Text dimColor>{row.who}</Text>
-              {'  '}
-              <Text bold>{u('paneModel')(levelText(row.level, userLang), row.enforced)}</Text>
+              <Text bold>{row.name.padEnd(nameWidth)}</Text>
+              {...row.bars.flatMap(b => [`   ${b.short} `, ...(width ? [...bar(b, width), ' '] : []), figure(b)])}
+              {row.bars.length === 0 ? <Text dimColor>{`   ${row.limits}`}</Text> : ''}
             </Button>
-            <Text dimColor>└ {row.limits}</Text>
-            {row.note && <Text>└ {u('noteLine')(row.note, row.noteByModel)}</Text>}
-            <Box flexDirection="row">
-              {row.active ? (
-                <Text dimColor>{u('paneActive')} </Text>
-              ) : (
-                <Button key={`switch:${row.key}`} onPress={switchHere(row)}>
-                  {u('paneSwitchHere')}
-                </Button>
-              )}
-              {!row.active && <Text> </Text>}
-              {!row.active && (
-                <Button key={`remove:${row.key}`} onPress={remove(row)} variant={pending === row.key ? 'primary' : undefined}>
-                  {pending === row.key ? u('paneReallyRemove') : u('paneRemove')}
-                </Button>
-              )}
-            </Box>
-            {Input && <Input key={`label:${row.key}`} label={u('paneName')} value={row.name} submitLabel={u('paneRename')} onSubmit={rename(row)} />}
-            {Input && <Input key={`note:${row.key}`} label={u('paneNote')} value={row.note} submitLabel={u('paneSaveNote')} onSubmit={editNote(row)} />}
+            <Text dimColor wrap="truncate-end">
+              {keyed && i < 9 ? '     ' : '  '}
+              {[row.active ? u('paneActive') : '', row.who, row.level === 'block' ? u('paneMayNo') : '', row.note ? u('noteLine')(row.note, row.noteByModel) : ''].filter(Boolean).join(' · ')}
+            </Text>
           </Box>
         ))}
-        <Text dimColor>{u('paneLegend')}</Text>
+        <Box flexDirection={narrow ? 'column' : 'row'} marginTop={1}>
+          {refreshButton}
+          {!narrow && <Text> </Text>}
+          <Button key="auto" hotkey="a" onPress={changeAuto}>
+            {u('paneAuto')(may)}
+            {...hint('a')}
+          </Button>
+        </Box>
       </Box>
     )
+  })
+
+  // Esc on an account's page goes back to the list; on the list it closes the pane.
+  on('ui.close', async ($, e, next) => {
+    if (e.id !== PANE || e.origin.kind !== 'person' || !shown) return next(e)
+    const from = shown
+    await showView($, '')
+    await placePane($, '')
+    void safe(() => $.ui.focus({ requestId: PANE, key: from }))
+    return { deny: 'account-switcher: back to the list of accounts' }
   })
 
   // ---------------------------------------------------------------- The store is not the model's
@@ -1683,9 +1893,15 @@ export const register: Register = (on, options) => {
         case 'open':
           return { text: (await openPane($)) ? t('settingsOpened') : await overview($, { refresh: false }) }
         case 'settings':
-        case 'ui':
-          await openPane($)
-          return { text: t('settingsOpened') }
+        case 'ui': {
+          // With a name: that account's page.
+          if (!tail) return { text: (await openPane($)) ? t('settingsOpened') : await overview($, { refresh: false }) }
+          const accounts = await listAccounts($)
+          await ensureLabels($, accounts)
+          const found = findAccount(accounts, tail, lang)
+          if ('error' in found) return { text: found.error }
+          return { text: (await openPane($, keyOfFile(found.data))) ? t('settingsOpenedOn')(shortName(found.data)) : await overview($, { refresh: false }) }
+        }
         case 'where':
         case 'doctor':
           return { text: await whereReport($, lang) }
