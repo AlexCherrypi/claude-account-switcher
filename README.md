@@ -93,7 +93,7 @@ for 3 minutes, and `refresh` reads again (at most every 30 s per account).
   one's 5-hour and 7-day limits, the account with the most room, and whether the model may
   switch. A weekly limit that counts one model only (the usage endpoint's `limits[]` of kind
   `weekly_scoped`, else `model_scoped[]`) is listed under the model's name, e.g. `Fable 36%`,
-  with its reset where that is not the 7-day window's. An account counts as full by its
+  with its reset where that is not the 7-day window's, and with `– used up` from 97%. An account counts as full by its
   5-hour or 7-day limit only – but one whose limit for the session's own model is used up (97%
   and more) is not named as the account with the most room.
 - `mcp__account-switcher__switch` `{ account, reason }`: switches to another saved account, which

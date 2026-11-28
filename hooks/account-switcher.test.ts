@@ -251,7 +251,7 @@ describe('limits without switching', () => {
     seen.usageExtra.set('at-b1', { limits: [], model_scoped: [{ display_name: 'Fable', utilization: 99, resets_at: new Date(NOW + 24 * HOUR).toISOString() }] })
     const text = String((await call($, 'accounts')).result)
     expect(text).toContain('5-hour 91% (resets in 2 h 0 min) · 7-day 40% (resets in 3 d 0 h) · Fable 36% · read just now')
-    expect(text).toContain('└ 5-hour 12% (resets in 2 h 0 min) · 7-day 30% (resets in 3 d 0 h) · Fable 99% (resets in 24 h 0 min) · read just now')
+    expect(text).toContain('└ 5-hour 12% (resets in 2 h 0 min) · 7-day 30% (resets in 3 d 0 h) · Fable 99% (resets in 24 h 0 min) – used up · read just now')
     // It is shown, but an account is full only by its 5-hour or 7-day limit …
     expect(text).toContain('Most room elsewhere: 1. private')
     expect(text).not.toContain('full')
