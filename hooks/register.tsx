@@ -1,6 +1,6 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
-import type { AccountRow } from '../types'
+import type { AccountRow, LimitBar } from '../types'
 import { langOf, msg } from './i18n'
 import type { Lang } from './i18n'
 
@@ -42,7 +42,9 @@ type OAuthTokens = {
 }
 
 type LimitKind = 'five_hour' | 'seven_day'
-type Limit = { kind: LimitKind; percent: number; resetsAt: string | null }
+// kind: a LimitKind, or SCOPED + a model's name for a weekly limit that counts that model
+// only (e.g. "seven_day_scoped:Fable") – shown, but never what makes an account full.
+type Limit = { kind: string; percent: number; resetsAt: string | null }
 type Usage = { at: number; limits: Limit[] }
 
 // One file per account.
@@ -62,10 +64,10 @@ type AccountFile = {
   lastUsage?: Usage
   // Its refresh token was refused: only a new /login with it brings it back.
   needsLogin?: boolean
-  // On the allow list: the model may switch to it on its own. Otherwise it may only ask,
-  // and the user confirms in a dialog the plugin opens.
+  // Gone with 0.11: it marked the allow list, back when the model had to ask for the others.
+  // Every account not blocked is allowed now; the field is dropped on the next write.
   autoSwitch?: boolean
-  // Excluded: the model may not switch to it at all, not even by asking. The user still can.
+  // Excluded: the model may not switch to it at all. The user still can.
   modelBlocked?: boolean
   // What the user (or a model) wants kept in mind for this account, e.g. "weekends only".
   // A hint only: the plugin shows it everywhere the account is named, it enforces nothing.
@@ -114,14 +116,17 @@ const LOGIN_LOOKS_MS = [5_000, 15_000, 30_000, 60_000, 2 * MINUTE] // after /log
 const HTTP_TIMEOUT_MS = 15_000
 // Past these, an account counts as full (CTM's built-in safety marks).
 const FULL_AT: Record<LimitKind, number> = { five_hour: 95, seven_day: 97 }
+// From here a limit's bar is drawn as running high.
+const HIGH_AT = 80
 const STORE_SETTINGS = 'settings'
+const SCOPED = 'seven_day_scoped:'
 
 let allowModelSwitchDefault = true
 let cooldownMs = 5 * MINUTE
 let autoSave = true
 let configuredStoreDir = ''
 let configuredKeychain = ''
-let alwaysAsk: string[] = [] // emails, @domains or organization names, lower case
+let neverSwitch: string[] = [] // emails, @domains or organization names, lower case
 let configuredLanguage = 'auto'
 let userLang: Lang = 'en' // what the person reads; the model reads English
 let settings: Settings | null = null
@@ -469,7 +474,6 @@ function accountFrom(oauthAccount: Record<string, unknown>, tokens: OAuthTokens,
     oauthAccount,
     claudeAiOauth: tokens,
     ...(before?.lastUsage ? { lastUsage: before.lastUsage } : {}),
-    ...(before?.autoSwitch ? { autoSwitch: true } : {}),
     ...(before?.modelBlocked ? { modelBlocked: true } : {}),
     ...(before?.note ? { note: before.note, noteBy: before.noteBy ?? 'user', noteAt: before.noteAt ?? at } : {}),
   }
@@ -579,13 +583,13 @@ async function ensureLabels($: EngineInterface, accounts: Account[]): Promise<vo
   }
 }
 
-// On the alwaysAsk list (the userConfig option, which managed settings can pin): the model
-// must ask before switching there, whatever the account's own setting says.
-function mustAsk(a: AccountFile): boolean {
+// On the neverSwitch list (the userConfig option, which managed settings can pin; the old
+// alwaysAsk counts too): the model may not switch there, whatever the account's own setting says.
+function enforcedBlock(a: AccountFile): boolean {
   const email = a.email?.toLowerCase() ?? ''
   const org = a.organizationName?.toLowerCase() ?? ''
   const orgId = a.organizationUuid?.toLowerCase() ?? ''
-  return alwaysAsk.some(x => (x.startsWith('@') ? email.endsWith(x) : x === email || x === org || x === orgId))
+  return neverSwitch.some(x => (x.startsWith('@') ? email.endsWith(x) : x === email || x === org || x === orgId))
 }
 
 // A label names one account: refused where another saved account carries it already.
@@ -642,7 +646,25 @@ function parseUsage(text: string, at: number): Usage | null {
     const reset = typeof x.resets_at === 'string' && Number.isFinite(Date.parse(x.resets_at)) ? new Date(Date.parse(x.resets_at)).toISOString() : null
     limits.push({ kind, percent: x.utilization, resetsAt: reset })
   }
-  return { at, limits }
+  // The weekly limits that count one model only, each with a percentage of its own: limits[]
+  // names them as { kind: 'weekly_scoped', percent, resets_at, scope: { model: { display_name } } },
+  // model_scoped[] as { display_name, utilization, resets_at } – read where limits[] names none.
+  const scoped: Limit[] = []
+  const add = (name: unknown, percent: unknown, resetsAt: unknown) => {
+    const n = typeof name === 'string' ? name.replace(/\s+/g, ' ').trim().slice(0, 40) : ''
+    if (!n || typeof percent !== 'number' || !Number.isFinite(percent) || scoped.some(l => l.kind === SCOPED + n)) return
+    const reset = typeof resetsAt === 'string' && Number.isFinite(Date.parse(resetsAt)) ? new Date(Date.parse(resetsAt)).toISOString() : null
+    scoped.push({ kind: SCOPED + n, percent, resetsAt: reset })
+  }
+  for (const l of Array.isArray(body.limits) ? body.limits : []) {
+    if (!isObject(l) || l.kind !== 'weekly_scoped') continue
+    const model = isObject(l.scope) ? l.scope.model : null
+    add(isObject(model) ? model.display_name : null, l.percent, l.resets_at)
+  }
+  if (scoped.length === 0) {
+    for (const m of Array.isArray(body.model_scoped) ? body.model_scoped : []) if (isObject(m)) add(m.display_name, m.utilization, m.resets_at)
+  }
+  return { at, limits: limits.length > 0 ? [...limits, ...scoped] : limits }
 }
 
 class AuthError extends Error {}
@@ -762,24 +784,96 @@ function isFull(u: Usage | null, at: number): boolean {
   return (['five_hour', 'seven_day'] as const).some(k => (percentNow(limitOf(u, k), at) ?? 0) >= FULL_AT[k])
 }
 
-function fmtLimits(u: Usage | null, at: number, lang: Lang = 'en'): string {
-  if (!u) return msg(lang, 'limitsUnknown')
-  const parts: string[] = []
-  for (const [kind, name] of [['five_hour', msg(lang, 'fiveHour')], ['seven_day', msg(lang, 'sevenDay')]] as const) {
-    const l = limitOf(u, kind)
-    if (!l) continue
-    const reset = l.resetsAt ? Date.parse(l.resetsAt) : null
-    if (reset !== null && reset <= at) parts.push(msg(lang, 'windowReset')(name))
-    else parts.push(msg(lang, 'limit')(name, fmtPercent(l.percent), reset !== null ? fmtSpan(at, reset, lang) : null))
-  }
-  if (parts.length === 0) return msg(lang, 'noLimits')
-  return `${parts.join(' · ')} · ${at - u.at < MINUTE ? msg(lang, 'readJustNow') : msg(lang, 'readAgo')(fmtSpan(u.at, at, lang))}`
+// One limit of a reading as it is shown: the 5-hour and 7-day limits, then each model's own.
+type LimitPart = {
+  name: string
+  short: string
+  // 0 where the window has reset since the reading.
+  percent: number
+  isReset: boolean
+  // When it resets, where that is worth saying: a model's only where it is not the 7-day window's.
+  resetsAt: number | null
+  isModel: boolean
+  // Nothing more goes through it.
+  isFull: boolean
 }
 
-// The account with the most room: neither limit near full, the lowest 5-hour use first.
-function bestOther(readings: Reading[], activeUuid: string | null, at: number): Reading | null {
+// Empty where the reading holds neither the 5-hour nor the 7-day limit.
+function limitParts(u: Usage, at: number, lang: Lang = 'en'): LimitPart[] {
+  const parts: LimitPart[] = []
+  const add = (l: Limit, name: string, short: string, fullAt: number, isModel: boolean, ownReset: boolean) => {
+    const reset = l.resetsAt ? Date.parse(l.resetsAt) : null
+    const isReset = reset !== null && reset <= at
+    parts.push({ name, short, percent: isReset ? 0 : l.percent, isReset, resetsAt: ownReset && !isReset ? reset : null, isModel, isFull: !isReset && l.percent >= fullAt })
+  }
+  for (const [kind, key, short] of [['five_hour', 'fiveHour', '5h'], ['seven_day', 'sevenDay', '7d']] as const) {
+    const l = limitOf(u, kind)
+    if (l) add(l, msg(lang, key), short, FULL_AT[kind], false, true)
+  }
+  if (parts.length === 0) return parts
+  // A model's own weekly limit, by its name; its reset only where it is not the 7-day window's.
+  const week = limitOf(u, 'seven_day')?.resetsAt ?? null
+  for (const l of u.limits) {
+    if (!l.kind.startsWith(SCOPED)) continue
+    const name = l.kind.slice(SCOPED.length)
+    const reset = l.resetsAt ? Date.parse(l.resetsAt) : null
+    add(l, name, name, FULL_AT.seven_day, true, reset !== null && (week === null || Math.abs(reset - Date.parse(week)) > MINUTE))
+  }
+  return parts
+}
+
+function fmtRead(u: Usage, at: number, lang: Lang): string {
+  return at - u.at < MINUTE ? msg(lang, 'readJustNow') : msg(lang, 'readAgo')(fmtSpan(u.at, at, lang))
+}
+
+function fmtLimits(u: Usage | null, at: number, lang: Lang = 'en'): string {
+  if (!u) return msg(lang, 'limitsUnknown')
+  const parts = limitParts(u, at, lang)
+  if (parts.length === 0) return msg(lang, 'noLimits')
+  const texts = parts.map(p => {
+    if (p.isReset) return msg(lang, 'windowReset')(p.name)
+    // Used up: that model gets no further here, whatever room the 7-day limit has.
+    const usedUp = p.isModel && p.isFull ? ` – ${msg(lang, 'usedUp')}` : ''
+    return msg(lang, 'limit')(p.name, fmtPercent(p.percent), p.resetsAt !== null ? fmtSpan(at, p.resetsAt, lang) : null) + usedUp
+  })
+  return `${texts.join(' · ')} · ${fmtRead(u, at, lang)}`
+}
+
+// The same limits as the pane draws them.
+function limitBars(u: Usage | null | undefined, at: number, lang: Lang): LimitBar[] {
+  if (!u) return []
+  return limitParts(u, at, lang).map(p => ({
+    name: p.name,
+    short: p.short,
+    percent: Math.max(0, Math.min(100, p.percent)),
+    text: fmtPercent(p.percent),
+    reset: [
+      p.isReset ? msg(lang, 'paneWindowReset') : p.resetsAt !== null ? msg(lang, 'paneResets')(fmtSpan(at, p.resetsAt, lang)) : '',
+      p.isFull ? msg(lang, p.isModel ? 'usedUp' : 'full') : '',
+    ].filter(Boolean).join(' · '),
+    tone: p.isFull ? 'full' : p.percent >= HIGH_AT ? 'high' : 'ok',
+  }))
+}
+
+// Whether the account's weekly limit for the session's own model is used up: a limit under
+// a model's name (e.g. "Fable") counts where the session's model id holds that name.
+function isModelFull(u: Usage | null, model: string | null, at: number): boolean {
+  if (!u || !model) return false
+  const id = model.toLowerCase()
+  return u.limits.some(l => l.kind.startsWith(SCOPED) && id.includes(l.kind.slice(SCOPED.length).toLowerCase()) && (percentNow(l, at) ?? 0) >= FULL_AT.seven_day)
+}
+
+// The account with the most room: neither limit near full, nor the weekly limit of the
+// session's model (`model`, its id) where the account has one; the lowest 5-hour use first.
+function bestOther(readings: Reading[], activeUuid: string | null, at: number, model: string | null = null): Reading | null {
   const candidates = readings.filter(
-    r => keyOfFile(r.account.data) !== activeUuid && r.usage && !isFull(r.usage, at) && !r.account.data.needsLogin && !r.account.data.modelBlocked,
+    r =>
+      keyOfFile(r.account.data) !== activeUuid &&
+      r.usage &&
+      !isFull(r.usage, at) &&
+      !isModelFull(r.usage, model, at) &&
+      !r.account.data.needsLogin &&
+      levelOf(r.account.data) !== 'block',
   )
   candidates.sort((a, b) => {
     const p = (r: Reading, k: LimitKind) => percentNow(limitOf(r.usage, k), at) ?? 0
@@ -793,32 +887,37 @@ function bestOther(readings: Reading[], activeUuid: string | null, at: number): 
 type Level = AccountRow['level']
 
 function levelOf(a: AccountFile): Level {
-  return a.modelBlocked ? 'block' : a.autoSwitch && !mustAsk(a) ? 'allow' : 'ask'
+  // There is no "ask first" any more: an account the model used to have to ask for is allowed.
+  return a.modelBlocked || enforcedBlock(a) ? 'block' : 'allow'
 }
 
-// Sets what the model may do for one account; refuses `allow` on the alwaysAsk list.
+// Sets what the model may do for one account; refuses `allow` on the neverSwitch list.
 // Answers what changed, in a sentence, or the refusal.
 async function setLevel($: EngineInterface, account: Account, level: Level, lang: Lang = 'en'): Promise<{ text: string; refused?: true }> {
-  if (level === 'allow' && mustAsk(account.data)) return { refused: true, text: msg(lang, 'alwaysAskRefused')(describe(account.data)) }
-  account.data.autoSwitch = level === 'allow'
+  if (level === 'allow' && enforcedBlock(account.data)) return { refused: true, text: msg(lang, 'neverSwitchRefused')(describe(account.data)) }
+  delete account.data.autoSwitch
   account.data.modelBlocked = level === 'block'
   await writeAccount($, account)
-  const key = level === 'allow' ? 'nowAllow' : level === 'ask' ? 'nowAsk' : 'nowBlock'
-  return { text: msg(lang, key)(describe(account.data)) }
+  return { text: msg(lang, level === 'allow' ? 'nowAllow' : 'nowBlock')(describe(account.data)) }
 }
 
-// Enter on a row: on to the next level, past `allow` where asking is enforced.
-function nextLevel(level: Level, enforced: boolean): Level {
-  const order: Level[] = enforced ? ['ask', 'block'] : ['allow', 'ask', 'block']
-  return order[(order.indexOf(level) + 1) % order.length] ?? 'ask'
-}
-
-function levelText(level: Level, lang: Lang): string {
-  return msg(lang, level === 'allow' ? 'levelAllow' : level === 'ask' ? 'levelAsk' : 'levelBlock')
+// Enter on a row: switch freely <-> never.
+function nextLevel(level: Level): Level {
+  return level === 'allow' ? 'block' : 'allow'
 }
 
 const PANE = 'account-switcher'
-const rows = atom({ plugin: 'account-switcher', key: 'rows' } as const, [] as AccountRow[], { shape: 'rows-2' })
+const rows = atom({ plugin: 'account-switcher', key: 'rows' } as const, [] as AccountRow[], { shape: 'rows-4' })
+// The account whose page the pane shows; '' the list. `shown` is the same for the hooks that do not draw.
+const view = atom({ plugin: 'account-switcher', key: 'view' } as const, '', { shape: 'view-1' })
+let shown = ''
+// How many accounts the list last drew, for the rows it asks for.
+let paneAccounts = 0
+const ACCOUNT_PAGE_ROWS = 21
+// Wide enough for the list's bars where the pane is docked beside the transcript.
+const PANE_COLUMNS = 84
+const LIST_MAX_ROWS = 32
+const maySwitch = atom({ plugin: 'account-switcher', key: 'maySwitch' } as const, true, { shape: 'may-1' })
 const pendingRemove = atom({ plugin: 'account-switcher', key: 'pendingRemove' } as const, '', { shape: 'pending-1' })
 
 // What the pane draws, from the account files (their last readings: no server request).
@@ -831,17 +930,34 @@ async function refreshRows($: EngineInterface): Promise<void> {
   const list: AccountRow[] = accounts.map(a => ({
     key: keyOfFile(a.data),
     name: shortName(a.data),
-    who: [a.data.email, a.data.organizationName, a.data.subscriptionType].filter(Boolean).join(' · '),
+    // An organization named after the email ("x@y's Organization") says nothing new.
+    who: [a.data.email, a.data.email && a.data.organizationName?.startsWith(a.data.email) ? null : a.data.organizationName, a.data.subscriptionType]
+      .filter(Boolean)
+      .join(' · '),
     level: levelOf(a.data),
-    enforced: mustAsk(a.data),
+    enforced: enforcedBlock(a.data),
     active: keyOfFile(a.data) === activeKey,
     limits:
       (a.data.lastUsage ? fmtLimits(a.data.lastUsage, at, userLang) : msg(userLang, 'limitsNotRead')) +
       (a.data.lastUsage && isFull(a.data.lastUsage, at) ? ` · ${msg(userLang, 'full')}` : ''),
+    bars: limitBars(a.data.lastUsage, at, userLang),
+    read: a.data.lastUsage ? fmtRead(a.data.lastUsage, at, userLang) : '',
     note: a.data.note ?? '',
     noteByModel: a.data.noteBy === 'model',
   }))
   await update($, rows, () => list)
+  paneAccounts = list.length
+  const may = await modelMaySwitch($)
+  await update($, maySwitch, () => may)
+  // An account that is gone has no page.
+  if (shown && !list.some(r => r.key === shown)) await showView($, '')
+}
+
+// Which page the pane shows: an account's (its key), or '' for the list.
+async function showView($: EngineInterface, key: string): Promise<void> {
+  shown = key
+  await update($, view, () => key)
+  await update($, pendingRemove, () => '')
 }
 
 // Deletes an account's file; refused for the active one (autoSave would save it again).
@@ -888,10 +1004,20 @@ function noteForModel(a: AccountFile): string | null {
   return a.note ? `Note (by ${a.noteBy === 'model' ? 'a model' : 'the user'}): ${a.note}` : null
 }
 
-// Opens the settings pane; false where no surface draws it (a headless run).
-async function openPane($: EngineInterface): Promise<boolean> {
+// Opens the pane on the list, or on one account's page; false where no surface draws it
+// (a headless run).
+async function openPane($: EngineInterface, key = ''): Promise<boolean> {
+  await showView($, key)
   await refreshRows($)
-  const r = await safe(() => $.ui.open({ id: PANE, title: msg(userLang, 'paneTitle'), focus: true, closeOnEscape: true }))
+  return placePane($, key)
+}
+
+// Asks for the rows the page needs: the list grows with the accounts, an account's page is
+// as tall as its limits, buttons and fields. Each open sets the pane's size anew.
+async function placePane($: EngineInterface, key: string): Promise<boolean> {
+  const count = paneAccounts
+  const wanted = key ? ACCOUNT_PAGE_ROWS : Math.min(LIST_MAX_ROWS, 5 + 3 * Math.max(1, count))
+  const r = await safe(() => $.ui.open({ id: PANE, title: msg(userLang, 'paneTitle'), focus: true, closeOnEscape: true, rows: wanted, columns: PANE_COLUMNS }))
   return r?.isPlaced === true
 }
 
@@ -994,7 +1120,7 @@ async function overview($: EngineInterface, { refresh, forModel = false }: { ref
     // Every line starts with a glyph: Claude Code shifts lines that start with spaces.
     const mark = keyOfFile(d) === activeUuid ? '▶' : '○'
     const facts = [d.email, d.displayName, d.organizationName, d.subscriptionType].filter(Boolean).join(' · ')
-    const allow = t(d.modelBlocked ? 'listMayNot' : mustAsk(d) ? 'listAsksEnforced' : d.autoSwitch ? 'listMay' : 'listAsks')
+    const allow = t(levelOf(d) === 'allow' ? 'listMay' : enforcedBlock(d) ? 'listMayNotEnforced' : 'listMayNot')
     lines.push(`${mark} ${i + 1}. ${d.label ? `${d.label} – ` : ''}${facts || d.accountUuid} · ${allow}`)
     let detail = `└ ${fmtLimits(r.usage, at, lang)}`
     if (r.usage && isFull(r.usage, at)) detail += ` · ${t('full')}`
@@ -1005,7 +1131,8 @@ async function overview($: EngineInterface, { refresh, forModel = false }: { ref
     if (note) lines.push(`└ ${note}`)
   })
   if (syncError) lines.push(t('couldNotReadLogin')(syncError))
-  const best = bestOther(readings, activeUuid, at)
+  const model = (await safe(() => $.session.model())) ?? null
+  const best = bestOther(readings, activeUuid, at, typeof model === 'string' ? model : null)
   const may = await modelMaySwitch($)
   lines.push(
     best
@@ -1021,7 +1148,6 @@ async function overview($: EngineInterface, { refresh, forModel = false }: { ref
   lines.push(
     may
       ? `You may switch on your own to accounts marked "model may switch here" (${T_SWITCH}${cooldownMs > 0 ? `, at most every ${cooldownMs / MINUTE} min` : ''}); ` +
-          `to one marked "model asks first", ${T_SWITCH} puts the switch to the user in a dialog and switches only if they confirm; ` +
           'to one marked "model may NOT switch here" never (only the user can, with /account switch).'
       : 'The user has NOT allowed you to switch on your own: suggest a switch to them instead (/account switch <name>).',
   )
@@ -1164,7 +1290,7 @@ function tellModel($: EngineInterface, text: string): Promise<unknown> {
 }
 
 function levelForModel(a: AccountFile): string {
-  return a.modelBlocked ? 'you may NOT switch here' : mustAsk(a) || !a.autoSwitch ? 'you ask the user first' : 'you may switch here on your own'
+  return levelOf(a) === 'block' ? 'you may NOT switch here' : 'you may switch here on your own'
 }
 
 // ~/.claude.json names the active account, and every switch writes it – this session's,
@@ -1216,8 +1342,8 @@ const NOTES_RULE =
 const BRIEFING = [
   '# Account switcher',
   'The user keeps several Claude accounts; the account-switcher plugin can switch this session (and every Claude Code session on this machine) between them in seconds, without a restart.',
-  `- ${T_ACCOUNTS}: the saved accounts (label, email, name, organization, plan), which is active, and each one's 5-hour and 7-day limits – read from the server without switching; refresh=true reads them anew.`,
-  `- ${T_SWITCH}: switches to another saved account from your next request on (needs "account" and a short "reason"). Only while the user lets you – ${T_ACCOUNTS} says whether. To an account on the user's allow list ("model may switch here") it switches at once, not more often than the cooldown; to one marked "model asks first" it first asks the user in a dialog and switches only if they confirm – a "no" is final for now, do not ask again right away; to one marked "model may NOT switch here" you may not switch at all – do not try or ask, suggest it to the user if it is the only one with room.`,
+  `- ${T_ACCOUNTS}: the saved accounts (label, email, name, organization, plan), which is active, and each one's 5-hour and 7-day limits – read from the server without switching; refresh=true reads them anew. A figure under a model's name (e.g. "Fable 36%") is that account's weekly limit for that model alone: when it is what runs out, another account's may still have room – and an account where it says "used up" is no place to carry on with that model, whatever its other limits say.`,
+  `- ${T_SWITCH}: switches to another saved account from your next request on (needs "account" and a short "reason"). Only while the user lets you – ${T_ACCOUNTS} says whether. To an account marked "model may switch here" it switches at once, not more often than the cooldown; to one marked "model may NOT switch here" you may not switch at all – do not try, suggest it to the user if it is the only one with room.`,
   `- ${T_SAVE}: saves the account signed in now (normally that happens on its own).`,
   `- ${T_NOTE}: reads or sets an account's note. ${NOTES_RULE} Change a note only when the user asks you to or agrees; they are told when you do.`,
   '- When the active account changes outside your own switches (another Claude Code session, a /login), you are told in a message, with the new account\'s limits, your level there and its note.',
@@ -1235,7 +1361,11 @@ export const register: Register = (on, options) => {
   configuredKeychain = String(options.keychainService ?? '').trim()
   configuredLanguage = String(options.language ?? 'auto').trim().toLowerCase() || 'auto'
   userLang = 'en'
-  alwaysAsk = String(options.alwaysAsk ?? '')
+  // alwaysAsk is the option's name before 0.11, when the model could still ask: its
+  // accounts are now ones the model may not switch to (an organization's list stays a limit).
+  neverSwitch = [options.neverSwitch, options.alwaysAsk]
+    .map(x => String(x ?? ''))
+    .join(',')
     .split(/[,;\n]/)
     .map(x => x.trim().toLowerCase())
     .filter(Boolean)
@@ -1268,8 +1398,8 @@ export const register: Register = (on, options) => {
       description:
         'Account switcher: switches Claude Code to another saved account, effective from your next request – no restart. ' +
         'The current account\'s login is saved first. Only while the user lets you (see ' +
-        `${T_ACCOUNTS}). An account on the user\'s allow list is switched to at once (at most every ${cooldownMs / MINUTE} min); ` +
-        'for any other the user is asked in a dialog first and decides. Use it to go on working when the ' +
+        `${T_ACCOUNTS}). An account the user has not excluded is switched to at once (at most every ${cooldownMs / MINUTE} min); ` +
+        'one they excluded is refused. Use it to go on working when the ' +
         'active account\'s limits run high and another has room. It switches every Claude Code session on this machine.',
       inputSchema: {
         type: 'object',
@@ -1313,8 +1443,8 @@ export const register: Register = (on, options) => {
     await safe(() =>
       $.command.register({
         name: 'account',
-        description: 'Claude accounts: /account opens the settings pane · list (as text) · switch <name> · allow|ask|block <name> · note <name> [text] · save [label] · label <name> <label> · remove <name> · auto on|off · where',
-        argumentHint: '[list|settings|switch|allow|ask|block|note|save|label|remove|auto|where] …',
+        description: 'Claude accounts: /account opens the settings pane · list (as text) · switch <name> · allow|block <name> · note <name> [text] · save [label] · label <name> <label> · remove <name> · auto on|off · where',
+        argumentHint: '[list|settings|switch|allow|block|note|save|label|remove|auto|where] …',
       }),
     )
     await ensureSettings($)
@@ -1386,44 +1516,17 @@ export const register: Register = (on, options) => {
     await ensureLabels($, accounts)
     const target = findAccount(accounts, account)
     if ('error' in target) return { deny: `Account switcher: ${target.error}` }
-    if (target.data.modelBlocked) {
+    if (levelOf(target.data) === 'block') {
       return {
         deny:
-          `Account switcher: the user has excluded ${describe(target.data)} from switches by you – you may not switch there, ` +
-          `and do not ask for it. Only the user can switch there (/account switch ${shortName(target.data)}). ` +
+          `Account switcher: the user has excluded ${describe(target.data)} from switches by you – you may not switch there. ` +
+          `Only the user can switch there (/account switch ${shortName(target.data)}). ` +
           'Pick another account, or go on on the current one or pause as CTM asks.',
       }
     }
-    if (target.data.autoSwitch && !mustAsk(target.data)) {
-      const at = await now($)
-      if (at - lastModelSwitchAt < cooldownMs) {
-        return { deny: `Account switcher: you switched ${fmtSpan(lastModelSwitchAt, at)} ago – wait ${fmtSpan(at, lastModelSwitchAt + cooldownMs)} more (no switching back and forth).` }
-      }
-    } else {
-      // Not on the allow list: the user decides, in a dialog this plugin opens – the
-      // model cannot answer it, and no permission mode or classifier settles it.
-      const live = await safe(() => readLive($))
-      if (live && keyOf(live.oauthAccount) === keyOfFile(target.data)) return { result: `Already on ${describe(target.data)} – nothing to switch.` }
-      const u = <K extends Parameters<typeof msg>[1]>(key: K) => msg(userLang, key)
-      let answer: string | undefined
-      try {
-        answer = await $.ui.ask(u('askQuestion')(describe(target.data), reason), {
-          header: u('askHeader'),
-          options: [
-            { label: u('askSwitch'), description: u('askSwitchHint') },
-            { label: u('askStay'), description: u('askStayHint') },
-          ],
-        } as never)
-      } catch {
-        answer = undefined
-      }
-      if (answer !== u('askSwitch')) {
-        return {
-          deny:
-            `Account switcher: the user did not confirm the switch to ${describe(target.data)}${answer ? ` (answer: ${answer})` : ''}. ` +
-            'Do not ask again for this right away; go on on the current account or pause as CTM asks.',
-        }
-      }
+    const at = await now($)
+    if (at - lastModelSwitchAt < cooldownMs) {
+      return { deny: `Account switcher: you switched ${fmtSpan(lastModelSwitchAt, at)} ago – wait ${fmtSpan(at, lastModelSwitchAt + cooldownMs)} more (no switching back and forth).` }
     }
     try {
       return { result: await switchTo($, keyOfFile(target.data), { by: 'model', reason }) }
@@ -1459,27 +1562,58 @@ export const register: Register = (on, options) => {
 
   // ---------------------------------------------------------------- The settings pane
 
+  // Two pages: the list of every account, and one account's page with its limits and settings.
+  // A row of the list is one Button, so a click anywhere on it, its number, or Enter opens it.
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button } = $.ui.resolve(e)
     // Mobile draws no text fields: renaming is /account label there.
     const Input = e.surface === 'mobile' ? null : $.ui.resolve(e).Input
     const list = await read($, rows)
-    const u = <K extends Parameters<typeof msg>[1]>(key: K) => msg(userLang, key)
+    const viewed = await read($, view)
+    const current = list.find(r => r.key === viewed) ?? null
+    shown = current?.key ?? ''
+    const may = await read($, maySwitch)
     const pending = await read($, pendingRemove)
+    const u = <K extends Parameters<typeof msg>[1]>(key: K) => msg(userLang, key)
+    const columns = e.props.bodyColumns
+    // Docked beside the transcript the pane is narrow: shorter texts, buttons one under the other.
+    const narrow = columns < 70
+    // Only a terminal has the keys to name.
+    const keyed = e.surface === 'terminal'
+    const hint = (key: string) => (keyed ? [<Text dimColor>{` (${key})`}</Text>] : [])
     const find = async (key: string) => (await listAccounts($)).find(a => keyOfFile(a.data) === key)
-    const say = (text: string) => toast($, `${u('askHeader')}: ${text}`)
+    const say = (text: string) => toast($, `${u('toastHeader')}: ${text}`)
+    const focus = (key: string) => void safe(() => $.ui.focus({ requestId: PANE, key }))
+    const open = (row: AccountRow) => async () => {
+      await showView($, row.key)
+      await placePane($, row.key)
+      focus(row.active ? 'back' : `switch:${row.key}`)
+    }
+    const back = async () => {
+      const from = shown
+      await showView($, '')
+      await placePane($, '')
+      if (from) focus(from)
+    }
     const change = (row: AccountRow) => async () => {
       const account = await find(row.key)
       if (account) {
-        const level = nextLevel(levelOf(account.data), mustAsk(account.data))
+        const level = nextLevel(levelOf(account.data))
         const r = await setLevel($, account, level, userLang)
         if (r.refused) say(r.text)
         else {
-          // The model is told, as after /account allow|ask|block.
-          const forModel = msg('en', level === 'allow' ? 'nowAllow' : level === 'ask' ? 'nowAsk' : 'nowBlock')(describe(account.data))
+          // The model is told, as after /account allow|block.
+          const forModel = msg('en', level === 'allow' ? 'nowAllow' : 'nowBlock')(describe(account.data))
           await tellModel($, `[The user changed this in the account settings pane.] ${forModel}`)
         }
       }
+      await refreshRows($)
+    }
+    const changeAuto = async () => {
+      await setModelMaySwitch($, !may)
+      const now = await modelMaySwitch($)
+      say(u('autoChanged')(now))
+      await tellModel($, `[The user changed this in the account settings pane.] ${now ? 'You may now switch accounts on your own when it helps' : 'You may NOT switch accounts on your own any more – suggest switches to the user instead'}.`)
       await refreshRows($)
     }
     const switchHere = (row: AccountRow) => async () => {
@@ -1493,13 +1627,14 @@ export const register: Register = (on, options) => {
         say(errorText(err))
       }
       await refreshRows($)
+      focus('back')
     }
     const remove = (row: AccountRow) => async () => {
       if (pending !== row.key) return update($, pendingRemove, () => row.key)
       await update($, pendingRemove, () => '')
       const account = await find(row.key)
       say(account ? await removeAccount($, account, userLang) : u('paneGone'))
-      await refreshRows($)
+      await refreshRows($) // the account is gone: back on the list
     }
     const rename = (row: AccountRow) => async (value: string) => {
       const account = await find(row.key)
@@ -1518,48 +1653,148 @@ export const register: Register = (on, options) => {
       await refreshRows($)
       toast($, u('paneRead'))
     }
+    const TONE = { ok: 'success', high: 'warning', full: 'error' } as const
+    // A limit as a bar of `width` cells: the used part in its tone, the rest dim.
+    const bar = (b: LimitBar, width: number) => {
+      const used = b.percent <= 0 ? 0 : Math.max(1, Math.min(width, Math.round((b.percent / 100) * width)))
+      return [<Text color={TONE[b.tone]}>{'█'.repeat(used)}</Text>, <Text dimColor>{'░'.repeat(width - used)}</Text>]
+    }
+    const figure = (b: LimitBar) => (b.tone === 'ok' ? <Text>{b.text.padStart(4)}</Text> : <Text color={TONE[b.tone]}>{b.text.padStart(4)}</Text>)
+    const refreshButton = (
+      <Button key="refresh" hotkey="r" onPress={refresh}>
+        {u('paneReadAnew')}
+        {...hint('r')}
+      </Button>
+    )
+
+    // ---- One account's page
+    if (current) {
+      const row = current
+      const nameWidth = Math.max(...row.bars.map(b => b.name.length), 0)
+      // The bar takes the room the name, the figure and the longest reset leave, so a line stays one line.
+      const resetWidth = Math.max(...row.bars.map(b => (b.reset ? b.reset.length + 2 : 0)), 0)
+      const width = Math.max(4, Math.min(20, columns - nameWidth - 2 - 1 - 4 - resetWidth))
+      return (
+        <Box flexDirection="column">
+          <Box flexDirection="row">
+            <Button key="back" hotkey="b" {...(row.active ? { autoFocus: true as const } : {})} onPress={back}>
+              {`← ${u('paneBack')}`}
+              {...hint('b')}
+            </Button>
+          </Box>
+          <Box flexDirection="column" marginTop={1}>
+            <Text bold>
+              {row.active ? '▶ ' : '○ '}
+              {row.name}
+              {row.active ? <Text color="success">{`  ${u('paneActive')}`}</Text> : ''}
+            </Text>
+            <Text dimColor>{row.who}</Text>
+          </Box>
+          <Box flexDirection="column" marginTop={1}>
+            {row.bars.length === 0 && <Text dimColor>{row.limits}</Text>}
+            {row.bars.map(b => (
+              <Text key={`bar:${b.name}`}>
+                {`${b.name.padEnd(nameWidth)}  `}
+                {...bar(b, width)}{' '}
+                {figure(b)}
+                <Text dimColor>{b.reset ? `  ${b.reset}` : ''}</Text>
+              </Text>
+            ))}
+            {row.read && <Text dimColor>{row.read}</Text>}
+          </Box>
+          {row.note && (
+            <Box marginTop={1}>
+              {/* Two lines of it: the whole note is in its field below. */}
+              <Text wrap="truncate-end" maxLines={2}>
+                {u('noteLine')(row.note, row.noteByModel)}
+              </Text>
+            </Box>
+          )}
+          <Box flexDirection="row" marginTop={1}>
+            {row.active ? (
+              <Text dimColor>{u('paneInUse')}</Text>
+            ) : (
+              <Button key={`switch:${row.key}`} hotkey="s" variant="primary" autoFocus onPress={switchHere(row)}>
+                {u('paneSwitchHere')}
+                {...hint('s')}
+              </Button>
+            )}
+          </Box>
+          <Box flexDirection="row">
+            {row.enforced ? (
+              <Text dimColor>{`${u('paneMay')(false)} (${u('paneEnforced')})`}</Text>
+            ) : (
+              <Button key={`level:${row.key}`} hotkey="m" onPress={change(row)}>
+                {u('paneMay')(row.level === 'allow')}
+                {...hint('m')}
+              </Button>
+            )}
+          </Box>
+          {!row.active && (
+            <Box flexDirection="row">
+              <Button key={`remove:${row.key}`} hotkey="x" onPress={remove(row)} {...(pending === row.key ? { variant: 'primary' as const } : {})}>
+                {pending === row.key ? u('paneReallyRemove') : u('paneRemove')}
+                {...hint('x')}
+              </Button>
+            </Box>
+          )}
+          <Box flexDirection="row">{refreshButton}</Box>
+          {Input && (
+            <Box flexDirection="column" marginTop={1}>
+              <Input key={`label:${row.key}`} label={u('paneName')} value={row.name} submitLabel={u('paneRename')} onSubmit={rename(row)} />
+              <Input key={`note:${row.key}`} label={u('paneNote')} value={row.note} submitLabel={u('paneSaveNote')} onSubmit={editNote(row)} />
+            </Box>
+          )}
+          <Box marginTop={1}>
+            <Text dimColor>{u(!keyed ? 'paneHelpAccountTouch' : narrow ? 'paneHelpAccountShort' : 'paneHelpAccount')}</Text>
+          </Box>
+        </Box>
+      )
+    }
+
+    // ---- The list
+    const nameWidth = Math.min(20, Math.max(...list.map(r => r.name.length), 0))
+    const width = columns >= 84 ? 8 : columns >= 64 ? 4 : 0
+    const first = Math.max(0, list.findIndex(r => r.active))
     return (
       <Box flexDirection="column">
         <Text bold>{u('paneTitle')}</Text>
-        <Text dimColor>{u('paneHelp')}</Text>
-        <Box flexDirection="row" marginTop={1}>
-          <Button key="refresh" onPress={refresh}>
-            {u('paneReadAnew')}
-          </Button>
-        </Box>
+        <Text dimColor>{u(!keyed ? 'paneHelpTouch' : narrow ? 'paneHelpShort' : 'paneHelp')}</Text>
         {list.length === 0 && <Text dimColor>{u('paneNone')}</Text>}
         {list.map((row, i) => (
           <Box key={`row-${row.key}`} flexDirection="column" marginTop={1}>
-            <Button key={row.key} plain autoFocus={i === 0 ? true : undefined} onPress={change(row)}>
+            <Button key={row.key} plain {...(i < 9 ? { hotkey: String(i + 1) } : {})} {...(i === first ? { autoFocus: true as const } : {})} onPress={open(row)}>
               {row.active ? '▶ ' : '○ '}
-              {row.name} <Text dimColor>{row.who}</Text>
-              {'  '}
-              <Text bold>{u('paneModel')(levelText(row.level, userLang), row.enforced && row.level === 'ask')}</Text>
+              <Text bold>{row.name.padEnd(nameWidth)}</Text>
+              {...row.bars.flatMap(b => [`   ${b.short} `, ...(width ? [...bar(b, width), ' '] : []), figure(b)])}
+              {row.bars.length === 0 ? <Text dimColor>{`   ${row.limits}`}</Text> : ''}
             </Button>
-            <Text dimColor>└ {row.limits}</Text>
-            {row.note && <Text>└ {u('noteLine')(row.note, row.noteByModel)}</Text>}
-            <Box flexDirection="row">
-              {row.active ? (
-                <Text dimColor>{u('paneActive')} </Text>
-              ) : (
-                <Button key={`switch:${row.key}`} onPress={switchHere(row)}>
-                  {u('paneSwitchHere')}
-                </Button>
-              )}
-              {!row.active && <Text> </Text>}
-              {!row.active && (
-                <Button key={`remove:${row.key}`} onPress={remove(row)} variant={pending === row.key ? 'primary' : undefined}>
-                  {pending === row.key ? u('paneReallyRemove') : u('paneRemove')}
-                </Button>
-              )}
-            </Box>
-            {Input && <Input key={`label:${row.key}`} label={u('paneName')} value={row.name} submitLabel={u('paneRename')} onSubmit={rename(row)} />}
-            {Input && <Input key={`note:${row.key}`} label={u('paneNote')} value={row.note} submitLabel={u('paneSaveNote')} onSubmit={editNote(row)} />}
+            <Text dimColor wrap="truncate-end">
+              {keyed && i < 9 ? '     ' : '  '}
+              {[row.active ? u('paneActive') : '', row.who, row.level === 'block' ? u('paneMayNo') : '', row.note ? u('noteLine')(row.note, row.noteByModel) : ''].filter(Boolean).join(' · ')}
+            </Text>
           </Box>
         ))}
-        <Text dimColor>{u('paneLegend')}</Text>
+        <Box flexDirection={narrow ? 'column' : 'row'} marginTop={1}>
+          {refreshButton}
+          {!narrow && <Text> </Text>}
+          <Button key="auto" hotkey="a" onPress={changeAuto}>
+            {u('paneAuto')(may)}
+            {...hint('a')}
+          </Button>
+        </Box>
       </Box>
     )
+  })
+
+  // Esc on an account's page goes back to the list; on the list it closes the pane.
+  on('ui.close', async ($, e, next) => {
+    if (e.id !== PANE || e.origin.kind !== 'person' || !shown) return next(e)
+    const from = shown
+    await showView($, '')
+    await placePane($, '')
+    void safe(() => $.ui.focus({ requestId: PANE, key: from }))
+    return { deny: 'account-switcher: back to the list of accounts' }
   })
 
   // ---------------------------------------------------------------- The store is not the model's
@@ -1643,7 +1878,6 @@ export const register: Register = (on, options) => {
           return { text: await removeAccount($, found, lang) }
         }
         case 'allow':
-        case 'ask':
         case 'block': {
           const accounts = await listAccounts($)
           await ensureLabels($, accounts)
@@ -1652,16 +1886,22 @@ export const register: Register = (on, options) => {
           const level = verb.toLowerCase() as Level
           const r = await setLevel($, found, level, lang)
           if (r.refused) return { text: r.text }
-          const forModel = msg('en', level === 'allow' ? 'nowAllow' : level === 'ask' ? 'nowAsk' : 'nowBlock')(describe(found.data))
+          const forModel = msg('en', level === 'allow' ? 'nowAllow' : 'nowBlock')(describe(found.data))
           return { text: r.text, context: [`The user changed this with /account ${verb}: ${forModel}`] }
         }
         // /account alone opens the pane; where nothing can draw it, the list instead.
         case 'open':
           return { text: (await openPane($)) ? t('settingsOpened') : await overview($, { refresh: false }) }
         case 'settings':
-        case 'ui':
-          await openPane($)
-          return { text: t('settingsOpened') }
+        case 'ui': {
+          // With a name: that account's page.
+          if (!tail) return { text: (await openPane($)) ? t('settingsOpened') : await overview($, { refresh: false }) }
+          const accounts = await listAccounts($)
+          await ensureLabels($, accounts)
+          const found = findAccount(accounts, tail, lang)
+          if ('error' in found) return { text: found.error }
+          return { text: (await openPane($, keyOfFile(found.data))) ? t('settingsOpenedOn')(shortName(found.data)) : await overview($, { refresh: false }) }
+        }
         case 'where':
         case 'doctor':
           return { text: await whereReport($, lang) }
