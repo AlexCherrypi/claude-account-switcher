@@ -738,6 +738,11 @@ async function fetchUsage($: EngineInterface, account: Account, active: Live | n
   if (r.status === 401) {
     await renew($, account)
     r = await fetchJson($, url, { headers: usageHeaders(account.data.claudeAiOauth.accessToken) })
+    if (r.status === 401) {
+      // A token just renewed and refused all the same: only a new login brings it back.
+      account.data.needsLogin = true
+      await safe(() => writeAccount($, account))
+    }
   }
   if (r.status === 401 || r.status === 403) throw new AuthError(`the server refused its token (HTTP ${r.status})`)
   if (!r.ok) throw new Error(r.status === 429 ? 'the server answered 429 (asked too often) – try again in a few minutes' : `the server answered HTTP ${r.status}`)
@@ -762,6 +767,8 @@ async function usageOf($: EngineInterface, account: Account, live: Live | null, 
   try {
     const usage = await fetchUsage($, account, live)
     account.data.lastUsage = usage
+    // The server took its token: whatever was wrong with the login is over.
+    delete account.data.needsLogin
     await safe(() => writeAccount($, account))
     return { account, usage, error: null, fresh: true }
   } catch (err) {
@@ -907,13 +914,13 @@ function nextLevel(level: Level): Level {
 }
 
 const PANE = 'account-switcher'
-const rows = atom({ plugin: 'account-switcher', key: 'rows' } as const, [] as AccountRow[], { shape: 'rows-4' })
+const rows = atom({ plugin: 'account-switcher', key: 'rows' } as const, [] as AccountRow[], { shape: 'rows-5' })
 // The account whose page the pane shows; '' the list. `shown` is the same for the hooks that do not draw.
 const view = atom({ plugin: 'account-switcher', key: 'view' } as const, '', { shape: 'view-1' })
 let shown = ''
 // How many accounts the list last drew, for the rows it asks for.
 let paneAccounts = 0
-const ACCOUNT_PAGE_ROWS = 21
+const ACCOUNT_PAGE_ROWS = 23
 // Wide enough for the list's bars where the pane is docked beside the transcript.
 const PANE_COLUMNS = 84
 const LIST_MAX_ROWS = 32
@@ -942,11 +949,13 @@ async function refreshRows($: EngineInterface): Promise<void> {
       (a.data.lastUsage && isFull(a.data.lastUsage, at) ? ` · ${msg(userLang, 'full')}` : ''),
     bars: limitBars(a.data.lastUsage, at, userLang),
     read: a.data.lastUsage ? fmtRead(a.data.lastUsage, at, userLang) : '',
+    login: a.data.needsLogin ? 'expired' : keyOfFile(a.data) === activeKey || a.data.lastUsage ? 'ok' : 'unknown',
     note: a.data.note ?? '',
     noteByModel: a.data.noteBy === 'model',
   }))
   await update($, rows, () => list)
-  paneAccounts = list.length
+  // A login that ran out takes a line of its own in the list.
+  paneAccounts = list.length + list.filter(r => r.login === 'expired').length / 3
   const may = await modelMaySwitch($)
   await update($, maySwitch, () => may)
   // An account that is gone has no page.
@@ -1016,7 +1025,7 @@ async function openPane($: EngineInterface, key = ''): Promise<boolean> {
 // as tall as its limits, buttons and fields. Each open sets the pane's size anew.
 async function placePane($: EngineInterface, key: string): Promise<boolean> {
   const count = paneAccounts
-  const wanted = key ? ACCOUNT_PAGE_ROWS : Math.min(LIST_MAX_ROWS, 5 + 3 * Math.max(1, count))
+  const wanted = key ? ACCOUNT_PAGE_ROWS : Math.min(LIST_MAX_ROWS, Math.ceil(5 + 3 * Math.max(1, count)))
   const r = await safe(() => $.ui.open({ id: PANE, title: msg(userLang, 'paneTitle'), focus: true, closeOnEscape: true, rows: wanted, columns: PANE_COLUMNS }))
   return r?.isPlaced === true
 }
@@ -1689,6 +1698,11 @@ export const register: Register = (on, options) => {
               {row.active ? <Text color="success">{`  ${u('paneActive')}`}</Text> : ''}
             </Text>
             <Text dimColor>{row.who}</Text>
+            {row.login === 'expired' ? (
+              <Text color="error">{u('paneLoginExpiredHelp')}</Text>
+            ) : (
+              <Text dimColor>{row.login === 'unknown' ? u('paneLoginUnknown') : row.active ? u('paneLoginInUse') : u('paneLoginOk')(row.read)}</Text>
+            )}
           </Box>
           <Box flexDirection="column" marginTop={1}>
             {row.bars.length === 0 && <Text dimColor>{row.limits}</Text>}
@@ -1769,6 +1783,12 @@ export const register: Register = (on, options) => {
               {...row.bars.flatMap(b => [`   ${b.short} `, ...(width ? [...bar(b, width), ' '] : []), figure(b)])}
               {row.bars.length === 0 ? <Text dimColor>{`   ${row.limits}`}</Text> : ''}
             </Button>
+            {row.login === 'expired' && (
+              <Text color="error" wrap="truncate-end">
+                {keyed && i < 9 ? '     ' : '  '}
+                {`⚠ ${u('paneLoginExpired')}`}
+              </Text>
+            )}
             <Text dimColor wrap="truncate-end">
               {keyed && i < 9 ? '     ' : '  '}
               {[row.active ? u('paneActive') : '', row.who, row.level === 'block' ? u('paneMayNo') : '', row.note ? u('noteLine')(row.note, row.noteByModel) : ''].filter(Boolean).join(' · ')}

@@ -30,6 +30,9 @@ export type AccountRow = {
   bars: LimitBar[]
   // "read 3 min ago"; '' where they were never read.
   read: string
+  // expired: its refresh token was refused, the user must sign in with it again.
+  // ok: the server took its token at the last reading (or the session runs on it). unknown: never read.
+  login: 'ok' | 'expired' | 'unknown'
   // The account's note ('' none) and whether a model wrote it.
   note: string
   noteByModel: boolean

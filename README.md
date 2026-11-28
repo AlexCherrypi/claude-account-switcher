@@ -21,7 +21,7 @@ two accounts, each with its own login and limits.
 | `oauthAccount` | The account record Claude Code keeps in `~/.claude.json` |
 | `claudeAiOauth` | The login itself: access token, refresh token, expiry, scopes |
 | `lastUsage` | The last 5-hour / 7-day reading, with a model's own weekly limit where the account has one |
-| `needsLogin` | Set when its refresh token was refused: sign in with it again |
+| `needsLogin` | Set when its refresh token was refused (or a token just renewed was): sign in with it again. Cleared by the next reading the server answers |
 | `note`, `noteBy`, `noteAt` | Its note (see [Notes per account](#notes-per-account)), who wrote it (`user` or `model`) and when |
 
 **These files hold your login tokens.** Treat them like passwords: don't sync, share or commit
@@ -141,7 +141,10 @@ limit rather than turning into a free pass.
 
 *The list* comes first: one row per account with its short name and its limits as bars and
 figures (5h, 7d, and a model's own weekly limit such as Fable's), and under it the email,
-organization, plan and the start of its note. The active account is marked `▶`. A row is one
+organization, plan and the start of its note. The active account is marked `▶`. An account whose login ran out (the server refused its refresh
+token) carries a red line, **login expired – sign in again**; its page says how: `/login` with
+that account, then `/account save`. The page of every other account says when the server last
+took its login (each reading of the limits checks it). A row is one
 button: **click** it anywhere, press its **number**, or move to it with Tab or the arrows and
 press Enter. Below the list, **Read limits anew** (`r`) asks the server for every account's
 limits, and **The model switches on its own: yes/no** (`a`) is `/account auto`.
