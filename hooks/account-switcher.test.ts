@@ -806,7 +806,7 @@ describe('the pane: a login that ran out', () => {
     await clock.advance(5 * 60_000)
     await ui.press({ key: 'refresh' } as never)
     expect(file(seen, `${STORE}/bbbb-2222.json`).needsLogin).toBeUndefined()
-    expect(await ui.find({ type: 'Text', text: /Login valid \(confirmed when the limits were last read: read / } as never)).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /Login valid \(the server took it at the last reading of the limits\)/ } as never)).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: /Login expired/ } as never)).toBeFalsy()
     await ui.unmount()
   })

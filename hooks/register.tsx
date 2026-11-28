@@ -1701,7 +1701,7 @@ export const register: Register = (on, options) => {
             {row.login === 'expired' ? (
               <Text color="error">{u('paneLoginExpiredHelp')}</Text>
             ) : (
-              <Text dimColor>{row.login === 'unknown' ? u('paneLoginUnknown') : row.active ? u('paneLoginInUse') : u('paneLoginOk')(row.read)}</Text>
+              <Text dimColor>{row.login === 'unknown' ? u('paneLoginUnknown') : row.active ? u('paneLoginInUse') : u('paneLoginOk')}</Text>
             )}
           </Box>
           <Box flexDirection="column" marginTop={1}>
