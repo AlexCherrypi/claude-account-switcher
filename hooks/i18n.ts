@@ -21,6 +21,7 @@ const en = {
   readJustNow: 'read just now',
   readAgo: (span: string) => `read ${span} ago`,
   full: 'FULL',
+  usedUp: 'used up',
 
   // Naming an account
   nameIt: 'name the account: its label, email, name, number in the list, or uuid',
@@ -165,6 +166,7 @@ const de: Partial<Messages> = {
   readJustNow: 'gerade gelesen',
   readAgo: span => `vor ${span} gelesen`,
   full: 'VOLL',
+  usedUp: 'aufgebraucht',
 
   nameIt: 'Nenne den Account: Kurzname, E-Mail, Name, Nummer in der Liste oder UUID',
   fits: (query, n, list) => `„${query}“ passt zu ${n} Accounts: ${list} – bitte genauer`,
@@ -296,6 +298,7 @@ const fr: Partial<Messages> = {
   readJustNow: 'lu à l’instant',
   readAgo: span => `lu il y a ${span}`,
   full: 'PLEIN',
+  usedUp: 'épuisée',
 
   nameIt: 'indique le compte : son nom court, e-mail, nom, numéro dans la liste ou uuid',
   fits: (query, n, list) => `« ${query} » correspond à ${n} comptes : ${list} – sois plus précis`,

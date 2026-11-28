@@ -801,7 +801,11 @@ function fmtLimits(u: Usage | null, at: number, lang: Lang = 'en'): string {
     const reset = l.resetsAt ? Date.parse(l.resetsAt) : null
     const own = reset !== null && (week === null || Math.abs(reset - Date.parse(week)) > MINUTE)
     if (reset !== null && reset <= at) parts.push(msg(lang, 'windowReset')(name))
-    else parts.push(msg(lang, 'limit')(name, fmtPercent(l.percent), own ? fmtSpan(at, reset as number, lang) : null))
+    else {
+      // Used up: that model gets no further here, whatever room the 7-day limit has.
+      const usedUp = l.percent >= FULL_AT.seven_day ? ` – ${msg(lang, 'usedUp')}` : ''
+      parts.push(msg(lang, 'limit')(name, fmtPercent(l.percent), own ? fmtSpan(at, reset as number, lang) : null) + usedUp)
+    }
   }
   return `${parts.join(' · ')} · ${at - u.at < MINUTE ? msg(lang, 'readJustNow') : msg(lang, 'readAgo')(fmtSpan(u.at, at, lang))}`
 }
@@ -1260,7 +1264,7 @@ const NOTES_RULE =
 const BRIEFING = [
   '# Account switcher',
   'The user keeps several Claude accounts; the account-switcher plugin can switch this session (and every Claude Code session on this machine) between them in seconds, without a restart.',
-  `- ${T_ACCOUNTS}: the saved accounts (label, email, name, organization, plan), which is active, and each one's 5-hour and 7-day limits – read from the server without switching; refresh=true reads them anew. A figure under a model's name (e.g. "Fable 36%") is that account's weekly limit for that model alone: when it is what runs out, another account's may still have room.`,
+  `- ${T_ACCOUNTS}: the saved accounts (label, email, name, organization, plan), which is active, and each one's 5-hour and 7-day limits – read from the server without switching; refresh=true reads them anew. A figure under a model's name (e.g. "Fable 36%") is that account's weekly limit for that model alone: when it is what runs out, another account's may still have room – and an account where it says "used up" is no place to carry on with that model, whatever its other limits say.`,
   `- ${T_SWITCH}: switches to another saved account from your next request on (needs "account" and a short "reason"). Only while the user lets you – ${T_ACCOUNTS} says whether. To an account marked "model may switch here" it switches at once, not more often than the cooldown; to one marked "model may NOT switch here" you may not switch at all – do not try, suggest it to the user if it is the only one with room.`,
   `- ${T_SAVE}: saves the account signed in now (normally that happens on its own).`,
   `- ${T_NOTE}: reads or sets an account's note. ${NOTES_RULE} Change a note only when the user asks you to or agrees; they are told when you do.`,
