@@ -775,6 +775,54 @@ describe('the pane: the list, then one account', () => {
   })
 })
 
+describe('the pane: a login that ran out', () => {
+  const PANE = {
+    plugin: 'account-switcher',
+    component: 'Pane',
+    requestId: 'account-switcher',
+    surface: 'terminal',
+    props: { title: 'Accounts', isFocused: true, bodyColumns: 100, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} },
+  } as const
+
+  test('the list marks it, its page says how to sign in again, and a reading the server answers clears it', async ($, on) => {
+    const { seen, clock } = world(on)
+    saveB(seen, tokens('dead', NOW - HOUR))
+    await $.session.start({ cwd: '/' } as never)
+    expect(String((await call($, 'accounts', { refresh: true })).result)).toMatch(/NEEDS A NEW LOGIN/)
+    expect(file(seen, `${STORE}/bbbb-2222.json`).needsLogin).toBe(true)
+    await command($, 'settings')
+
+    const ui = await $.ui.mount(PANE as never)
+    expect(await ui.find({ type: 'Text', text: /⚠ login expired – sign in again/ } as never)).toBeTruthy()
+    await ui.press({ key: 'aaaa-1111|org-a' } as never)
+    expect(await ui.find({ type: 'Text', text: /Login valid \(this session runs on it\)/ } as never)).toBeTruthy()
+    await ui.press({ key: 'back' } as never)
+    await ui.press({ key: 'bbbb-2222|org-b' } as never)
+    expect(await ui.find({ type: 'Text', text: /Login expired: the server refused its refresh token\. Sign in with this account again \(\/login\)/ } as never)).toBeTruthy()
+
+    // The user signed in with it again: the next reading clears the mark.
+    saveB(seen, tokens('b1'))
+    seen.files.set(`${STORE}/bbbb-2222.json`, JSON.stringify({ ...file(seen, `${STORE}/bbbb-2222.json`), needsLogin: true }))
+    await clock.advance(5 * 60_000)
+    await ui.press({ key: 'refresh' } as never)
+    expect(file(seen, `${STORE}/bbbb-2222.json`).needsLogin).toBeUndefined()
+    expect(await ui.find({ type: 'Text', text: /Login valid \(the server took it at the last reading of the limits\)/ } as never)).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /Login expired/ } as never)).toBeFalsy()
+    await ui.unmount()
+  })
+
+  test('a token just renewed that the server still refuses marks the login as run out', async ($, on) => {
+    const { seen } = world(on)
+    // rt-b1 renews to at-b2; the usage endpoint knows neither token.
+    saveB(seen, tokens('b1', NOW - HOUR))
+    seen.usage.delete('at-b1')
+    seen.usage.delete('at-b2')
+    await $.session.start({ cwd: '/' } as never)
+    await call($, 'accounts', { refresh: true })
+    expect(file(seen, `${STORE}/bbbb-2222.json`).needsLogin).toBe(true)
+  })
+})
+
 describe('managing accounts in the pane', () => {
   const PANE = {
     plugin: 'account-switcher',
