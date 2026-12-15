@@ -38,11 +38,14 @@ them.
 3. Its tokens go where Claude Code keeps its login: `~/.claude/.credentials.json` (Linux,
    Windows) or the macOS keychain (`Claude Code-credentials`). Anything else stored there,
    such as MCP servers' tokens, stays as it is.
-4. Its `oauthAccount` replaces the one in `~/.claude.json`. Every other key stays as it is.
+4. Its `oauthAccount` replaces the one in `~/.claude.json`. In the same write the plugin answers
+   Claude Code's question for the sessions started under another account (see
+   [Sessions that follow a switch](#sessions-that-follow-a-switch)). Every other key stays as it
+   is.
 5. Claude Code sees that its login changed and uses the new one from its next request on.
 
 The switch applies to the **whole machine**: every Claude Code session that uses the same config
-dir runs on the new account from then on.
+dir runs on the new account from then on, without stopping to ask.
 
 ## Platforms
 
@@ -262,6 +265,36 @@ later too). From then on you switch with `/account switch`, without logging in a
 If an account shows **NEEDS A NEW LOGIN**, its refresh token was refused (revoked, or used
 up elsewhere). Sign in with it again (`/login`), and its file is updated.
 
+## Sessions that follow a switch
+
+A session belongs to the account it was started with. Once the login is another one, Claude
+Code stops every such session at a dialog, *This session belongs to another account*, with
+*Exit*, *Change login*, *Copy to … and continue* and *Continue, and don't ask again for A → B*.
+A switch is machine-wide, so every open session meets that dialog, and a background session
+waits there until somebody looks.
+
+The plugin gives the last answer ahead of time. Claude Code keeps it in `~/.claude.json`, one
+entry for each way between two accounts:
+
+```json
+"approvedAccountMoves": {
+  "login:<account A>:<organization A>>login:<account B>:<organization B>": true
+}
+```
+
+The plugin adds the entry for every way between two **saved** accounts: in the same write that
+names the new login at a switch, at a session's start, and when an account is saved for the
+first time. A `/login` with a saved account is covered the same way. Entries are only added. One
+that is already there stays as it is, and so does every entry for an account that is not in the
+store.
+
+A login with an account never saved here still raises the dialog once, because there is nothing
+to approve before the account is known. Set `approveMoves` to false to have Claude Code ask
+again; entries already written stay, remove them from `~/.claude.json` by hand.
+
+`approvedAccountMoves` is Claude Code's own record, not a documented setting. Should a later
+version name it differently, the dialog simply comes back.
+
 ## Languages
 
 What you read comes in **English, German or French**: `/account` and its subcommands, the
@@ -283,6 +316,7 @@ whatever you read.
 | `alwaysAsk` | empty | Old name of `neverSwitch`, read as such (asking is gone since 0.11) |
 | `language` | auto | `auto`, `en`, `de` or `fr`: the language of what you read (see [Languages](#languages)) |
 | `autoSave` | true | Save every new account you sign in with on its own. A saved account's file is always kept current as Claude Code renews its tokens (checked every 5 minutes, and at every switch and session end) |
+| `approveMoves` | true | Sessions started under another account carry on after a switch without Claude Code's dialog (see [Sessions that follow a switch](#sessions-that-follow-a-switch)) |
 | `storeDir` | empty | Folder for the account files; empty = `<config dir>/account-switcher/accounts` |
 | `keychainService` | empty | macOS only: the keychain item Claude Code uses, if it isn't the detected one (`Claude Code-credentials`, plus `-<hash>` when `CLAUDE_CONFIG_DIR` is set) |
 

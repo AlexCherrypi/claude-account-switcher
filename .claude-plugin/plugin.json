@@ -1,6 +1,6 @@
 {
   "name": "account-switcher",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "description": "Keeps every Claude account you sign in with in a file of its own (tokens, email, name, organization), switches the session to another one on the spot – writing the current account's tokens back first – and reads each account's 5-hour and 7-day limits without switching. The model can do it too, if you let it (on by default), to spread work over your accounts. Works with CTM.",
   "author": {
     "name": "AlexCherrypi"
@@ -47,6 +47,12 @@
       "type": "boolean",
       "title": "Save every account you sign in with",
       "description": "An account you /login with is saved to the account store on its own, and the tokens of the active account are written back there whenever Claude Code renews them.",
+      "default": true
+    },
+    "approveMoves": {
+      "type": "boolean",
+      "title": "Sessions follow a switch without asking",
+      "description": "Claude Code stops a session started under another account at a dialog (\"This session belongs to another account\") once the login changes. On: the plugin gives the dialog's \"Continue, and don't ask again\" for every way between two saved accounts (approvedAccountMoves in ~/.claude.json), so no session waits there. Off: Claude Code asks, and entries already there stay.",
       "default": true
     },
     "storeDir": {
