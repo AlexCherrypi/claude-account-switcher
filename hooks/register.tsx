@@ -124,6 +124,7 @@ const SCOPED = 'seven_day_scoped:'
 let allowModelSwitchDefault = true
 let cooldownMs = 5 * MINUTE
 let autoSave = true
+let approveMoves = true
 let configuredStoreDir = ''
 let configuredKeychain = ''
 let neverSwitch: string[] = [] // emails, @domains or organization names, lower case
@@ -419,6 +420,55 @@ function keyOfFile(a: AccountFile): string {
   return `${a.accountUuid}|${a.organizationUuid ?? ''}`
 }
 
+// ---------------------------------------------------------------- Sessions that follow the login
+//
+// A session belongs to the account it was started with. Once the login is another one,
+// Claude Code stops every such session at a dialog ("This session belongs to another
+// account") – every session on the machine, at every switch, and a background session waits
+// there unseen. The dialog's own "Continue, and don't ask again" is kept in ~/.claude.json,
+// one entry for each way between two accounts:
+//   approvedAccountMoves["login:<account>:<organization>>login:<account>:<organization>"] = true
+// The saved accounts are all the person's own, and a switch among them is theirs (or one they
+// let the model make): the plugin gives that answer for every way between two saved accounts,
+// so no session stops. Entries are only added; one that is there stays as it is.
+
+// How approvedAccountMoves names an account; null where the organization is not known.
+function moveParty(a: AccountFile): string | null {
+  const organization = a.organizationUuid ?? str(a.oauthAccount?.organizationUuid)
+  return a.accountUuid && organization ? `login:${a.accountUuid}:${organization}` : null
+}
+
+// Adds the entries `config` lacks for the ways between `accounts`; answers how many.
+function approveMovesIn(config: Record<string, unknown>, accounts: Account[]): number {
+  const parties = [...new Set(accounts.map(a => moveParty(a.data)).filter((p): p is string => p !== null))]
+  const moves: Record<string, unknown> = isObject(config.approvedAccountMoves) ? { ...config.approvedAccountMoves } : {}
+  let added = 0
+  for (const from of parties) {
+    for (const to of parties) {
+      const key = `${from}>${to}`
+      if (from === to || key in moves) continue
+      moves[key] = true
+      added += 1
+    }
+  }
+  if (added) config.approvedAccountMoves = moves
+  return added
+}
+
+// The same outside a switch (a session's start, an account saved for the first time), so a
+// login changed by other means finds the answer too. ~/.claude.json is written only where an
+// entry is missing.
+async function ensureMoves($: EngineInterface): Promise<void> {
+  if (!approveMoves) return
+  const path = await globalConfigPath($)
+  if (!path) return
+  const accounts = await listAccounts($)
+  if (accounts.length < 2) return
+  const config = await readGlobalConfig($, path)
+  if (!approveMovesIn(config, accounts)) return
+  await $.fs.write(path, `${JSON.stringify(config, null, 2)}\n`)
+}
+
 // ---------------------------------------------------------------- The account store
 
 function describe(a: AccountFile): string {
@@ -560,6 +610,8 @@ async function syncLive($: EngineInterface, { create = false, label }: { create?
   if (unchanged) return { account: existing, live, created: false }
   const account = { path: existing?.path ?? fileFor(dir, uuid), data }
   await writeAccount($, account)
+  // A new account: sessions may move between it and the others without being asked.
+  if (!existing) await safe(() => ensureMoves($))
   return { account, live, created: !existing }
 }
 
@@ -1255,6 +1307,8 @@ async function switchTo($: EngineInterface, query: string, how: SwitchBy): Promi
     try {
       const config = await readGlobalConfig($, live.configPath)
       config.oauthAccount = target.data.oauthAccount
+      // In the same write as the record: a session that sees the new login finds its answer.
+      if (approveMoves) approveMovesIn(config, accounts)
       await $.fs.write(live.configPath, `${JSON.stringify(config, null, 2)}\n`)
     } catch (err) {
       // Put the old login back, or tokens and account record would disagree.
@@ -1269,8 +1323,14 @@ async function switchTo($: EngineInterface, query: string, how: SwitchBy): Promi
     const at = await now($)
     if (how.by === 'model') lastModelSwitchAt = at
     // A Claude Code session that still held the old record may write it back soon after:
-    // look again a few times (syncLive puts the right record back).
-    for (const ms of [10_000, 30_000, 60_000, 120_000]) $.clock.after(ms, () => void safe(() => serial(() => syncLive($))))
+    // look again a few times (syncLive puts the right record back, ensureMoves the entries
+    // for the sessions that follow).
+    for (const ms of [10_000, 30_000, 60_000, 120_000]) {
+      $.clock.after(ms, () => void safe(() => serial(async () => {
+        await syncLive($)
+        await ensureMoves($)
+      })))
+    }
     const from = current ? describe(current.data) : t('noSavedAccount')
     toast($, msg(userLang, 'toastSwitched')(shortName(target.data), how.by === 'model'))
     void safe(() => refreshRows($)) // the settings pane, where it is open
@@ -1366,6 +1426,7 @@ export const register: Register = (on, options) => {
   allowModelSwitchDefault = options.allowModelSwitch !== false
   cooldownMs = Math.max(0, Number(options.switchCooldownMinutes ?? 5)) * MINUTE
   autoSave = options.autoSave !== false
+  approveMoves = options.approveMoves !== false
   configuredStoreDir = String(options.storeDir ?? '').trim()
   configuredKeychain = String(options.keychainService ?? '').trim()
   configuredLanguage = String(options.language ?? 'auto').trim().toLowerCase() || 'auto'
@@ -1459,6 +1520,7 @@ export const register: Register = (on, options) => {
     await ensureSettings($)
     userLang = await resolveLang($)
     await safe(() => serial(() => syncLive($)))
+    await safe(() => serial(() => ensureMoves($)))
     syncTimer?.cancel()
     // Claude Code renews the active account's tokens now and then: keep its file current,
     // so a switch away and back again finds a pair that still works.

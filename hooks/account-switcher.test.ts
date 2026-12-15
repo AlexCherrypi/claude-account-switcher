@@ -359,6 +359,66 @@ describe('switching', () => {
   })
 })
 
+describe('sessions follow a switch without Claude Code asking', () => {
+  const A_TO_B = 'login:aaaa-1111:org-a>login:bbbb-2222:org-b'
+  const B_TO_A = 'login:bbbb-2222:org-b>login:aaaa-1111:org-a'
+
+  test('a session’s start approves every way between the saved accounts, and leaves the rest of ~/.claude.json alone', async ($, on) => {
+    const { seen } = world(on)
+    saveB(seen)
+    // The person's own answers: one way they were asked about, one for an account not saved here.
+    const theirs = { [A_TO_B]: false, 'login:cccc-3333:org-c>login:aaaa-1111:org-a': true }
+    seen.files.set(CONFIG, JSON.stringify({ oauthAccount: ACCOUNT_A, numStartups: 7, approvedAccountMoves: theirs }))
+    await $.session.start({ cwd: '/' } as never)
+
+    const config = file(seen, CONFIG)
+    expect(config.approvedAccountMoves).toEqual({ ...theirs, [B_TO_A]: true })
+    expect(config.oauthAccount).toEqual(ACCOUNT_A)
+    expect(config.numStartups).toBe(7)
+  })
+
+  test('a switch writes them with the new login', async ($, on) => {
+    const { seen } = world(on)
+    saveB(seen)
+    await $.session.start({ cwd: '/' } as never)
+    // Gone since (another program rewrote the file).
+    seen.files.set(CONFIG, JSON.stringify({ oauthAccount: ACCOUNT_A, numStartups: 7 }))
+
+    expect((await call($, 'switch', { account: 'private', reason: '5-hour limit at 91%' })).deny).toBeUndefined()
+    const config = file(seen, CONFIG)
+    expect(config.oauthAccount).toEqual(ACCOUNT_B)
+    expect(config.approvedAccountMoves).toEqual({ [A_TO_B]: true, [B_TO_A]: true })
+    expect(config.numStartups).toBe(7)
+  })
+
+  test('a file that has them all is not written again', async ($, on) => {
+    const { seen } = world(on)
+    saveB(seen)
+    await $.session.start({ cwd: '/' } as never)
+    // Same content, other form: a write would bring the plugin's own form back.
+    const text = JSON.stringify(file(seen, CONFIG))
+    seen.files.set(CONFIG, text)
+    await $.session.start({ cwd: '/' } as never)
+    expect(seen.files.get(CONFIG)).toBe(text)
+  })
+
+  test('one account alone has no way to approve', async ($, on) => {
+    const { seen } = world(on)
+    await $.session.start({ cwd: '/' } as never)
+    expect(file(seen, CONFIG).approvedAccountMoves).toBeUndefined()
+  })
+
+  test('approveMoves off: Claude Code asks, as without the plugin', { options: { approveMoves: false } }, async ($, on) => {
+    const { seen } = world(on)
+    saveB(seen)
+    await $.session.start({ cwd: '/' } as never)
+    expect((await call($, 'switch', { account: 'private', reason: '5-hour limit at 91%' })).deny).toBeUndefined()
+    const config = file(seen, CONFIG)
+    expect(config.oauthAccount).toEqual(ACCOUNT_B)
+    expect(config.approvedAccountMoves).toBeUndefined()
+  })
+})
+
 describe('/account', () => {
   test('labels and removes accounts', async ($, on) => {
     const { seen } = world(on)
